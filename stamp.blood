@@ -254,8 +254,35 @@ priv fn civil_in(s: hound.stamp.Stamp, zone: hound.stamp.Zone) -> std.time.DateT
 /// `YYYY-MM-DD` in `zone`.
 pub fn day(s: hound.stamp.Stamp, zone: hound.stamp.Zone) -> str { std.time.format_civil(civil_in(s, zone), "%F") }
 
-/// `HH:MM:SS.mmm` in `zone`.
-pub fn clock(s: hound.stamp.Stamp, zone: hound.stamp.Zone) -> str {
-    let nanos = std.time.format_civil(civil_in(s, zone), "%T.%N")
-    nanos[0..12].clone()
+/// Equal for two stamps exactly when `day` is.
+pub fn day_number(s: hound.stamp.Stamp, zone: hound.stamp.Zone) -> i64 { split(s, zone).0 }
+
+/// `HH:MM:SS.mmm` in `zone`. By hand, because a report may have millions of events.
+pub fn push_clock(mut out: std.bytes.Bytes, s: hound.stamp.Stamp, zone: hound.stamp.Zone) {
+    let ms = split(s, zone).1 / 1_000_000
+    push_digits(mut out, ms / 3_600_000, 10)
+    out.push_byte(':')
+    push_digits(mut out, ms / 60_000 % 60, 10)
+    out.push_byte(':')
+    push_digits(mut out, ms / 1000 % 60, 10)
+    out.push_byte('.')
+    push_digits(mut out, ms % 1000, 100)
+}
+
+/// Days since 1970 in `zone`, and the nanoseconds since midnight.
+priv fn split(s: hound.stamp.Stamp, zone: hound.stamp.Zone) -> (i64, i64) {
+    let local = s.ns + zone.east_s * 1_000_000_000
+    let rest = local % 86_400_000_000_000
+    // Division rounds towards zero, and a zone can put early 1970 before the epoch.
+    if rest < 0 { rest += 86_400_000_000_000 }
+    ((local - rest) / 86_400_000_000_000, rest)
+}
+
+/// `n` in as many digits as `unit`, a power of ten, has.
+priv fn push_digits(mut out: std.bytes.Bytes, n: i64, unit: i64) {
+    let u = unit
+    while u > 0 {
+        out.push_byte('0' + (n / u % 10).to_u8())
+        u /= 10
+    }
 }

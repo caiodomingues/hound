@@ -67,10 +67,31 @@ test "continuations and nonsense have no stamp" {
     assert utc("java.lang.IllegalStateException: boom") == "none"
 }
 
+fn clock(s: hound.stamp.Stamp, zone: hound.stamp.Zone) -> str {
+    let out = std.bytes.Bytes.new()
+    hound.stamp.push_clock(mut out, s, zone)
+    std.text.from_utf8_lossy(out)
+}
+
+test "clock and day agree with the standard library" (seed: u64) {
+    let random = std.tape.fresh(seed)
+    for _ in 0..200 {
+        // Around the epoch, where a zone turns the time negative, and centuries later.
+        let ns = (random.pick(if random.pick(2) == 0 { 200_000 } else { 7_000_000_000 })).to_i64() * 1_000_000_000 + random.pick(1_000_000_000).to_i64()
+        let z = hound.stamp.Zone.parse(["Z", "-03:00", "+05:30", "-12:00"][random.pick(4)])?
+        let s = hound.stamp.Stamp { ns, zoned: true }
+        let east: i64 = if z.show() == "+00:00" { 0 } else if z.show() == "-03:00" { -10_800 } else if z.show() == "+05:30" { 19_800 } else { -43_200 }
+        let full = std.time.format_civil(std.time.at_offset(std.time.Timestamp { ns }, east), "%T.%N")
+        assert clock(s, z) == full[0..12]
+        let later = hound.stamp.Stamp { ns: ns + random.pick(100_000).to_i64() * 1_000_000_000, zoned: true }
+        assert (hound.stamp.day(s, z) == hound.stamp.day(later, z)) == (hound.stamp.day_number(s, z) == hound.stamp.day_number(later, z))
+    }
+}
+
 test "clock shows the display zone" {
     let z = hound.stamp.Zone.parse("-03:00")?
     let .Some(s) = hound.stamp.read("2026-12-23T01:04:01.120Z x y z", ctx(z)) else { fail std.Malformed { at: 0 } }
-    assert hound.stamp.clock(s, z) == "22:04:01.120"
+    assert clock(s, z) == "22:04:01.120"
     assert hound.stamp.day(s, z) == "2026-12-22"
     assert z.show() == "-03:00"
 }
@@ -80,5 +101,5 @@ test "reading arbitrary bytes never traps" (seed: u64, mut random: std.Tape) {
     let line = ""
     for _ in 0..random.pick(30) { line.push(parts[random.pick(parts.len())]) }
     let z = hound.stamp.Zone.parse("Z")?
-    if hound.stamp.read(line, ctx(z)) is .Some(s) { let _ = hound.stamp.clock(s, z) }
+    if hound.stamp.read(line, ctx(z)) is .Some(s) { let _ = clock(s, z) }
 }

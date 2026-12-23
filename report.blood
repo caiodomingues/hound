@@ -12,9 +12,10 @@ pub enum Format { Text, JsonLines }
 pub fn write(t: hound.trail.Trail, zone: hound.stamp.Zone, format: hound.report.Format) needs { std.sys.Stdio } fails { std.sys.IoError } {
     let out = std.bytes.Bytes.new()
     let layout = Layout.of(t, zone)
+    let day = Day { number: std.i64.MIN, text: "" }
     for i in 0..t.found.len() {
         match format {
-            .Text => push_event(mut out, t, i, zone, layout),
+            .Text => push_event(mut out, t, i, zone, layout, mut day),
             .JsonLines => push_event_json(mut out, t, i),
         }
         if out.len() >= FLUSH {
@@ -32,22 +33,38 @@ pub fn write(t: hound.trail.Trail, zone: hound.stamp.Zone, format: hound.report.
 @derive(Copy)
 priv struct Layout { dated: bool, width: u64 }
 
-priv fn place(t: hound.trail.Trail, e: hound.logs.Event) -> str { "${t.files[e.file].name}:${e.line}" }
+/// The last day printed: most events are on the day of the one before.
+priv struct Day { number: i64, text: str }
 
 priv fn Layout.of(t: hound.trail.Trail, zone: hound.stamp.Zone) -> Layout {
     let width: u64 = 0
-    let first: Option<str> = .None
+    let first: Option<i64> = .None
     let dated = false
     for f in t.found {
-        width = std.num.max(width, place(t, f.event).len())
+        width = std.num.max(width, t.files[f.event.file].name.len() + 1 + digits(f.event.line))
         let .Some(s) = f.event.when else { continue }
-        let day = hound.stamp.day(s, zone)
-        if first is .Some(d) { if !d.eq(day) { dated = true } } else { first = .Some(day) }
+        let day = hound.stamp.day_number(s, zone)
+        if first is .Some(d) { if d != day { dated = true } } else { first = .Some(day) }
     }
     Layout { dated, width: std.num.min(width, 40) }
 }
 
+priv fn digits(n: u64) -> u64 {
+    let count: u64 = 1
+    let rest = n / 10
+    while rest > 0 {
+        count += 1
+        rest /= 10
+    }
+    count
+}
+
 priv fn pad(mut out: std.bytes.Bytes, n: u64) { for _ in 0..n { out.push_byte(' ') } }
+
+/// Control characters but the tab: a byte is one when the entries for its low and high four bits share
+/// a bit.
+priv const CONTROL_LOW: [u8; 16] = [3, 3, 3, 3, 3, 3, 3, 3, 3, 2, 3, 3, 3, 3, 3, 7]
+priv const CONTROL_HIGH: [u8; 16] = [1, 2, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0]
 
 /// Log text reaches a terminal here: escape sequences in it must not. Colours are dropped whole.
 priv fn push_printable(mut out: std.bytes.Bytes, line: [u8]) {
@@ -61,7 +78,13 @@ priv fn push_printable(mut out: std.bytes.Bytes, line: [u8]) {
             if i < line.len() { i += 1 }
             continue
         }
-        out.push_byte(if (c < 32 && c != '\t') || c == 127 { '?' } else { c })
+        if (c < 32 && c != '\t') || c == 127 {
+            out.push_byte('?')
+            continue
+        }
+        let end = std.bytes.find_stop_nibble(line, i, line.len(), CONTROL_LOW, CONTROL_HIGH)
+        out.push_bytes(line[i - 1..end])
+        i = end
     }
 }
 
@@ -72,21 +95,23 @@ priv fn unwrapped(line: [u8]) -> Option<str> {
     .Some(message.trim_end())
 }
 
-priv fn push_event(mut out: std.bytes.Bytes, t: hound.trail.Trail, i: u64, zone: hound.stamp.Zone, l: Layout) {
+priv fn push_event(mut out: std.bytes.Bytes, t: hound.trail.Trail, i: u64, zone: hound.stamp.Zone, l: Layout, mut day: Day) {
     let f = t.found[i]
     let indent: u64 = if l.dated { 25 } else { 14 }
     if f.event.when is .Some(s) {
         if l.dated {
-            out.push_str(hound.stamp.day(s, zone))
+            let number = hound.stamp.day_number(s, zone)
+            if number != day.number { day = Day { number, text: hound.stamp.day(s, zone) } }
+            out.push_str(day.text)
             out.push_byte(' ')
         }
-        out.push_str(hound.stamp.clock(s, zone))
+        hound.stamp.push_clock(mut out, s, zone)
         out.push_str("  ")
     } else {
         out.push_str("(no time)")
         pad(mut out, indent - 9)
     }
-    let at = place(t, f.event)
+    let at = "${t.files[f.event.file].name}:${f.event.line}"
     out.push_str(at)
     pad(mut out, if at.len() < l.width { l.width - at.len() + 2 } else { 2 })
     let text: [u8] = f.event.text
