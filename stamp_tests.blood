@@ -17,6 +17,7 @@ test "every supported format reads as the same instant" {
     assert utc("{\"level\":\"info\",\"time\":\"2026-12-23T12:04:01Z\"}") == want
     assert utc("{\"ts\":1798027441,\"msg\":\"x\"}") == want
     assert utc("{\"ts\":1798027441000,\"msg\":\"x\"}") == want
+    assert utc("{\"ts\":1798027441}") == want
     assert utc("2026-12-23 12:04:01 x") == "$want assumed"
     assert utc("2026/12/23 12:04:01 [error] x") == "$want assumed"
     assert utc("2026-12-23 09:04:01 x", "-03:00") == "$want assumed"

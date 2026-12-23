@@ -141,7 +141,7 @@ priv fn in_json(line: [u8], assumed: hound.stamp.Zone) -> Option<hound.stamp.Sta
 ///
 /// Indented lines never start an event: a date inside a stack trace is not a new event.
 pub fn read(line: [u8], assumed: hound.stamp.Zone) -> Option<hound.stamp.Stamp> {
-    if line.len() < 19 || line[0] == ' ' || line[0] == '\t' { return .None }
+    if line.is_empty() || line[0] == ' ' || line[0] == '\t' { return .None }
     if line[0] == '{' { return in_json(line, assumed) }
     for i in 0..std.num.min(WINDOW, line.len()) {
         if line[i] < '0' || line[i] > '9' || (i > 0 && line[i - 1] >= '0' && line[i - 1] <= '9') { continue }

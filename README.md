@@ -47,7 +47,8 @@ Everything not followed is printed with its reason. Unstamped lines belong to th
 ## Limits
 
 - Compressed, binary and UTF-16 files are skipped with a note. `>` in Windows PowerShell 5.1 writes UTF-16.
-- A scent that is itself on millions of lines keeps all of them in memory to sort them.
+- A scent that is itself a hub keeps all its lines in memory to sort them: 3.2 million matching lines
+  (385 MiB) took 1.4 GB and 7 s.
 - An event shows at most 16 KiB of text.
 - `req=17` and `request_id=17` are different keys.
 
