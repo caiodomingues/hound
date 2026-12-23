@@ -1,0 +1,372 @@
+/// What an identifier is, where it starts and ends, and which ones are worth following.
+/// Works on bytes: key=value, logfmt, JSON and prose share one grammar, so no line has to be valid.
+namespace hound.pivot
+
+/// Equality here is the join: two lines are linked exactly when they carry equal pivots.
+@derive(Eq, Hash)
+pub enum Pivot {
+    /// Identifies itself (UUID, `req_8f2a`, e-mail, IPv4, or whatever the user typed). The key next
+    /// to it is ignored, so `trace=X` in one file joins `request_id=X` in another.
+    Value { text: str }
+    /// Means nothing without its key (`991`). `key` is a stem: `job`, `job_id`, `jobId` and
+    /// `job-id` all give `job`.
+    Keyed { key: str, value: str }
+}
+
+/// Why a token does not start a hop by itself. `--through` overrides every one of them.
+@derive(Copy, Eq)
+pub enum Why {
+    /// `12ms`, `3.5`, `40%`, a date.
+    Measure
+    /// No digit: `level=info`, `user=alice`.
+    Word
+    /// The key describes a place or a quantity, not a piece of work.
+    Attribute
+    /// Prose such as `job 991`, which has the same shape as `after 300`.
+    Mention
+}
+
+pub struct Token {
+    pub pivot: hound.pivot.Pivot
+    /// Key stem, or empty when nothing names the value.
+    pub key: str
+    /// Tokens of one family with different pivots are rivals: the letters of a prefixed id
+    /// (`req_8f2a` gives `req`), else the key stem. Empty when unknown.
+    pub family: str
+    /// `.None` when the token is worth following.
+    pub weak: Option<hound.pivot.Why>
+}
+
+pub struct BadScent { pub why: str }
+
+priv const ATTRIBUTE_KEYS: [str; 48] = [
+    "id", "status", "code", "level", "port", "line", "pid", "tid", "bytes", "size", "count", "total",
+    "duration", "elapsed", "took", "latency", "attempt", "attempts", "retry", "retries", "version", "step", "page", "index",
+    "limit", "offset", "len", "length", "timeout", "host", "hostname", "server", "node", "pod", "container", "env",
+    "region", "zone", "cluster", "service", "app", "method", "path", "url", "thread", "worker", "ip", "addr",
+]
+
+/// `hound.stamp` reads these; as identifiers they would only link lines of the same instant.
+priv const CLOCK_KEYS: [str; 6] = ["time", "ts", "timestamp", "@timestamp", "datetime", "date"]
+
+/// Longer runs are payloads (base64, JWT), not identifiers.
+priv const MAX_VALUE: u64 = 128
+
+priv fn has(set: [str], s: str) -> bool {
+    for x in set { if x.eq(s) { return true } }
+    false
+}
+
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+priv fn is_upper(c: u8) -> bool { c >= 'A' && c <= 'Z' }
+priv fn is_alpha(c: u8) -> bool { is_upper(c) || (c >= 'a' && c <= 'z') }
+priv fn is_hex(c: u8) -> bool { is_digit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') }
+priv fn is_word(c: u8) -> bool { is_digit(c) || is_alpha(c) || c == '_' }
+priv fn is_joint(c: u8) -> bool { c == '.' || c == '@' || c == '+' || c == '-' }
+priv fn is_blank(c: u8) -> bool { c == ' ' || c == '\t' }
+priv fn is_quote(c: u8) -> bool { c == '"' || c == '\'' || c == '\\' }
+
+priv fn text_of(d: [u8]) -> str { std.text.from_utf8_lossy(d) }
+
+/// `[lo, hi)` is a whole identifier: `991` is not one inside `1991`, `991.5` or `991-b`, but is
+/// in `991.` and `(991)`. An edge that is not a word character asks for nothing.
+priv fn is_whole(d: [u8], lo: u64, hi: u64) -> bool {
+    if is_word(d[lo]) && lo > 0 {
+        let c = d[lo - 1]
+        if is_word(c) || (is_joint(c) && lo > 1 && is_word(d[lo - 2])) { return false }
+    }
+    if is_word(d[hi - 1]) && hi < d.len() {
+        let c = d[hi]
+        if is_word(c) || (is_joint(c) && hi + 1 < d.len() && is_word(d[hi + 1])) { return false }
+    }
+    true
+}
+
+/// `requestId`, `request_id`, `request-id`, `REQUEST_ID` -> `request`. The suffix goes only at a
+/// separator or a case change, so `paid` stays `paid`.
+priv fn stem(key: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..key.len() {
+        let c = key[i]
+        if is_upper(c) {
+            if i > 0 && !is_upper(key[i - 1]) && is_word(key[i - 1]) && key[i - 1] != '_' { out.push_byte('_') }
+            out.push_byte(c + 32)
+        } else {
+            out.push_byte(if c == '-' || c == '.' { '_' } else { c })
+        }
+    }
+    let s = text_of(out)
+    for suffix in ["_id", "_uuid"] {
+        if s.len() > suffix.len() && s.ends_with(suffix) { return s[0..s.len() - suffix.len()].clone() }
+    }
+    s
+}
+
+priv struct Naming { key: str, strong: bool }
+
+priv fn skip_back(d: [u8], from: u64, quotes: bool) -> u64 {
+    let i = from
+    while i > 0 && (if quotes { is_quote(d[i - 1]) } else { is_blank(d[i - 1]) }) { i -= 1 }
+    i
+}
+
+priv fn key_start(d: [u8], end: u64) -> u64 {
+    let i = end
+    while i > 0 && (is_word(d[i - 1]) || d[i - 1] == '-' || d[i - 1] == '.' || d[i - 1] == '@') { i -= 1 }
+    i
+}
+
+/// What names the value starting at `lo`, read leftwards on the same line. Strong: `k=v`, `k:v`,
+/// `"k": v`. Weak: `k v`, `k #v`, `k: v`.
+priv fn naming(d: [u8], lo: u64) -> Option<Naming> {
+    let q = skip_back(d, lo, true)
+    let b = skip_back(d, q, false)
+    if b == 0 { return .None }
+    let sep = d[b - 1]
+    let end = b
+    let strong = false
+    if sep == '=' || sep == ':' || sep == '#' {
+        let k = skip_back(d, b - 1, false)
+        end = skip_back(d, k, true)
+        let tight = b == lo && k == b - 1
+        strong = sep == '=' || (sep == ':' && (end < k || tight))
+    } else if b == q || q < lo {
+        return .None
+    }
+    let start = key_start(d, end)
+    if start == end || !(is_alpha(d[start]) || d[start] == '_' || d[start] == '@') { return .None }
+    // `Main.java:120` is a source position, not an assignment.
+    if sep == ':' && end == b - 1 && std.bytes.find_byte(d, start, end, '.') < end { strong = false }
+    let key = stem(d[start..end])
+    if key.eq("id") {
+        if owner(d, start) is .Some(o) { return .Some(Naming { key: o, strong }) }
+    }
+    .Some(Naming { key, strong })
+}
+
+/// `"job":{"id":991}`: the object's own key names a bare `id` that opens it.
+priv fn owner(d: [u8], key_at: u64) -> Option<str> {
+    let i = skip_back(d, skip_back(d, key_at, true), false)
+    if i == 0 || d[i - 1] != '{' { return .None }
+    let j = skip_back(d, i - 1, false)
+    if j == 0 || d[j - 1] != ':' { return .None }
+    let end = skip_back(d, skip_back(d, j - 1, false), true)
+    let start = key_start(d, end)
+    if start == end { return .None }
+    .Some(stem(d[start..end]))
+}
+
+priv fn is_uuid(v: [u8]) -> bool {
+    if v.len() != 36 { return false }
+    for i in 0..v.len() {
+        let dash = i == 8 || i == 13 || i == 18 || i == 23
+        if dash != (v[i] == '-') || (!dash && !is_hex(v[i])) { return false }
+    }
+    true
+}
+
+priv fn is_ipv4(v: [u8]) -> bool {
+    let dots: u64 = 0
+    let run: u64 = 0
+    for c in v {
+        if c == '.' {
+            if run == 0 { return false }
+            dots += 1
+            run = 0
+        } else if is_digit(c) && run < 3 {
+            run += 1
+        } else {
+            return false
+        }
+    }
+    dots == 3 && run > 0
+}
+
+/// The family of a value that identifies itself, or `.None` when it needs a key.
+priv fn self_family(v: [u8]) -> Option<str> {
+    if is_uuid(v) { return .Some("") }
+    if is_ipv4(v) { return .Some("ip") }
+    let digits: u64 = 0
+    let letters: u64 = 0
+    let hex = true
+    for c in v {
+        if is_digit(c) { digits += 1 }
+        if is_alpha(c) { letters += 1 }
+        if !is_hex(c) { hex = false }
+    }
+    let at = std.bytes.find_byte(v, 0, v.len(), '@')
+    if at > 0 && at < v.len() && std.bytes.find_byte(v, at, v.len(), '.') < v.len() { return .Some("email") }
+    if hex && v.len() >= 12 && digits > 0 && letters > 0 { return .Some("") }
+    if digits == 0 || !is_alpha(v[0]) { return .None }
+    let cut: u64 = 0
+    for i in 0..v.len() { if v[i] == '_' || v[i] == '-' { cut = i } }
+    if cut == 0 || v.len() - cut - 1 < 4 { return .None }
+    let tail_digit = false
+    for c in v[cut + 1..] {
+        if is_joint(c) { return .None }
+        if is_digit(c) { tail_digit = true }
+    }
+    if !tail_digit { return .None }
+    let head: u64 = 0
+    while is_alpha(v[head]) { head += 1 }
+    .Some(stem(v[0..head]))
+}
+
+/// `next` is the byte after the value, or 0.
+priv fn weakness(v: [u8], next: u8) -> Option<hound.pivot.Why> {
+    let lead: u64 = 0
+    while lead < v.len() && is_digit(v[lead]) { lead += 1 }
+    let any = false
+    for c in v {
+        if c == '.' { return .Some(.Measure) }
+        if is_digit(c) { any = true }
+    }
+    if !any { return .Some(.Word) }
+    if next == '%' { return .Some(.Measure) }
+    if lead == 4 && v.len() >= 10 && v[4] == '-' && v[7] == '-' { return .Some(.Measure) }
+    if lead > 0 && lead < v.len() {
+        let unit = std.text.from_utf8_lossy(v[lead..])
+        if has(["ms", "s", "us", "ns", "m", "h", "d", "b", "B", "kb", "KB", "kB", "mb", "MB", "gb", "GB", "KiB", "MiB", "GiB", "x"], unit) { return .Some(.Measure) }
+    }
+    .None
+}
+
+/// `job=991` becomes `Keyed`; anything else is taken literally, spaces included.
+pub fn of_scent(raw: str) -> hound.pivot.Pivot fails { hound.pivot.BadScent } {
+    let text = raw.trim()
+    if text.is_empty() { fail hound.pivot.BadScent { why: "the scent is empty" } }
+    if std.bytes.find_byte(text, 0, text.len(), '\n') < text.len() { fail hound.pivot.BadScent { why: "the scent spans lines" } }
+    let eq = std.bytes.find_byte(text, 0, text.len(), '=')
+    if eq > 0 && eq + 1 < text.len() && key_start(text, eq) == 0 {
+        let value: [u8] = text[eq + 1..]
+        for c in value { if !is_word(c) && !is_joint(c) { return .Value { text } } }
+        if self_family(value).is_some() { return .Value { text: text_of(value) } }
+        return .Keyed { key: stem(text[0..eq]), value: text_of(value) }
+    }
+    .Value { text }
+}
+
+/// Every named or self-identifying token of `line`, left to right.
+///
+/// Law: a `Hunt` over the pivot of any token found here hits this line.
+pub fn tokens(line: [u8]) -> Vec<hound.pivot.Token> {
+    let out: Vec<Token> = []
+    let i: u64 = 0
+    while i < line.len() {
+        if !is_word(line[i]) {
+            i += 1
+            continue
+        }
+        let lo = i
+        while i < line.len() && (is_word(line[i]) || is_joint(line[i])) { i += 1 }
+        let hi = i
+        while is_joint(line[hi - 1]) { hi -= 1 }
+        if hi - lo > MAX_VALUE || !is_whole(line, lo, hi) { continue }
+        if token(line, lo, hi) is .Some(t) { out.push(t) }
+    }
+    out
+}
+
+priv fn token(line: [u8], lo: u64, hi: u64) -> Option<Token> {
+    let v = line[lo..hi]
+    let family = self_family(v)
+    let name = naming(line, lo)
+    let key = ""
+    let strong = false
+    if name is .Some(n) {
+        key = n.key.clone()
+        strong = n.strong
+    }
+    if strong && has(CLOCK_KEYS, key) { return .None }
+    let attribute = strong && has(ATTRIBUTE_KEYS, key)
+    if family is .Some(f) {
+        // `id=<uuid>` names nothing, yet the value stands on its own.
+        // An address is a place: every request of one client or proxy shares it.
+        let weak: Option<Why> = if (attribute && !key.eq("id")) || f.eq("ip") { .Some(.Attribute) } else { .None }
+        let named = if strong { key.clone() } else if f.eq("ip") { "ip" } else { "" }
+        return .Some(Token { pivot: .Value { text: text_of(v) }, key: named.clone(), family: if f.is_empty() { named } else { f.clone() }, weak })
+    }
+    if key.is_empty() { return .None }
+    let next: u8 = if hi < line.len() { line[hi] } else { 0 }
+    let weak = weakness(v, next)
+    if !strong {
+        if weak.is_some() || v.len() < 3 || !is_digit(v[0]) || has(ATTRIBUTE_KEYS, key) { return .None }
+        weak = .Some(.Mention)
+    } else if attribute {
+        weak = .Some(.Attribute)
+    }
+    .Some(Token { pivot: .Keyed { key: key.clone(), value: text_of(v) }, key: key.clone(), family: key, weak })
+}
+
+pub fn Pivot.show(p: hound.pivot.Pivot) -> str {
+    match p {
+        .Value(text) => text.clone(),
+        .Keyed { key, value } => "$key=$value",
+    }
+}
+
+priv fn needle(p: hound.pivot.Pivot) -> str {
+    match p {
+        .Value(text) => text.clone(),
+        .Keyed { value, .. } => value.clone(),
+    }
+}
+
+/// A set of pivots compiled for searching.
+pub struct Hunt {
+    priv pivots: Vec<hound.pivot.Pivot>
+    /// Parallel to `pivots`.
+    priv needles: Vec<str>
+    /// `.None` for a single distinct needle, which Aho-Corasick refuses.
+    priv many: Option<regex.AhoCorasick>
+}
+
+pub struct Hit {
+    pub at: u64
+    /// Indices into the pivots given to `Hunt.new`, ascending.
+    pub pivots: Vec<u64>
+}
+
+/// `pivots` must not be empty.
+pub fn Hunt.new(move pivots: Vec<hound.pivot.Pivot>) -> hound.pivot.Hunt {
+    let needles: Vec<str> = []
+    let distinct: Vec<str> = []
+    for p in pivots {
+        let n = needle(p)
+        if !distinct.contains(n) { distinct.push(n.clone()) }
+        needles.push(n)
+    }
+    let many = regex.aho_build(distinct)
+    Hunt { pivots, needles, many }
+}
+
+/// The next place in `data` carrying a pivot; `at` moves past its first byte, or to the end.
+///
+/// The engine only proposes a start offset: it reports one needle per start, which would hide
+/// `req-8f2a-3` behind `req-8f2a`.
+pub fn Hunt.next(h: hound.pivot.Hunt, data: [u8], mut at: u64) -> Option<hound.pivot.Hit> {
+    let n = data.len()
+    while at < n {
+        let lo = match h.many {
+            .Some(a) => match a.find_bytes_at(data, at) { .Some(s) => s.lo, .None => n },
+            .None => std.bytes.find(data, at, n, h.needles[0]),
+        }
+        if lo >= n { break }
+        at = lo + 1
+        let found: Vec<u64> = []
+        for i in 0..h.needles.len() {
+            let hi = lo + h.needles[i].len()
+            if hi <= n && data[lo..hi].eq(h.needles[i]) && is_whole(data, lo, hi) && named_right(h.pivots[i], data, lo) { found.push(i) }
+        }
+        if !found.is_empty() { return .Some(Hit { at: lo, pivots: found }) }
+    }
+    at = n
+    .None
+}
+
+priv fn named_right(p: hound.pivot.Pivot, d: [u8], lo: u64) -> bool {
+    match p {
+        .Value(_) => true,
+        .Keyed { key, .. } => if naming(d, lo) is .Some(n) { n.key.eq(key) } else { false },
+    }
+}

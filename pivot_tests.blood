@@ -1,0 +1,86 @@
+namespace hound.pivot_tests
+
+fn shown(line: str) -> str {
+    let out: Vec<str> = []
+    for t in hound.pivot.tokens(line) {
+        let mark = match t.weak {
+            .None => "",
+            .Some(.Measure) => "~measure",
+            .Some(.Word) => "~word",
+            .Some(.Attribute) => "~attribute",
+            .Some(.Mention) => "~mention",
+        }
+        out.push("${t.pivot.show()}$mark")
+    }
+    std.text.join(out, " ")
+}
+
+fn hits(scent: str, line: str) -> u64 {
+    let h = hound.pivot.Hunt.new([hound.pivot.of_scent(scent) ?? .Value { text: "?" }])
+    let at: u64 = 0
+    let n: u64 = 0
+    while h.next(line, mut at).is_some() { n += 1 }
+    n
+}
+
+test "one key spelled four ways is one pivot" {
+    for line in ["job=991", "\"job_id\":991", "jobId=\"991\"", "{\"JOB-ID\": 991}", "{\"job\":{\"id\":991}}"] {
+        assert shown(line) == "job=991"
+    }
+    assert shown("paid=991") == "paid=991"
+}
+
+test "self-identifying values drop their key" {
+    assert shown("req=req_8f2a by req_8f2a") == "req_8f2a req_8f2a"
+    assert shown("mail from ana@example.com.") == "ana@example.com"
+    assert shown("trace=550e8400-e29b-41d4-a716-446655440000") == "550e8400-e29b-41d4-a716-446655440000"
+    assert shown("peer 10.0.0.12:5432 up") == "10.0.0.12~attribute"
+}
+
+test "noise is named, not followed" {
+    assert shown("status=200 level=info took=12ms wait=12ms load=0.75 host=web1") == "status=200~attribute level=info~attribute took=12ms~attribute wait=12ms~measure load=0.75~measure host=web1~attribute"
+    assert shown("user=alice") == "user=alice~word"
+    assert shown("time=2026-12-23T12:04:01Z ts=1766491441") == ""
+    assert shown("at Main.java:120") == "main_java=120~mention"
+}
+
+test "prose pairs are only mentions" {
+    assert shown("created job 991 ok") == "job=991~mention"
+    assert shown("job: 991") == "job=991~mention"
+    assert shown("timeout after 30s") == ""
+}
+
+test "a hunt respects boundaries and keys" {
+    assert hits("job=991", "job=1991 job=9910 job=991.5 job=991-b order=991") == 0
+    assert hits("job=991", "job=991 \"job_id\":991, job #991. (job 991)") == 4
+    assert hits("req_8f2a", "req_8f2a, xreq_8f2a req_8f2ab [req_8f2a]") == 2
+    assert hits("a@b.com", "a@b.com.br a@b.com") == 1
+    assert hits("connection reset", "connection reset by peer; connection resets") == 1
+}
+
+test "a hunt over many pivots reports each of them" {
+    let h = hound.pivot.Hunt.new([.Keyed { key: "job", value: "991" }, .Keyed { key: "order", value: "991" }, .Value { text: "req_8f2a" }])
+    let at: u64 = 0
+    let line = "order=991 req_8f2a job=991"
+    let got: Vec<u64> = []
+    while h.next(line, mut at) is .Some(hit) { for p in hit.pivots { got.push(p) } }
+    assert got == [1, 2, 0]
+}
+
+test "scents parse as pivots" {
+    assert hound.pivot.of_scent("job_id=991")? == .Keyed { key: "job", value: "991" }
+    assert hound.pivot.of_scent("req=req_8f2a")? == .Value { text: "req_8f2a" }
+    assert hound.pivot.of_scent(" connection reset ")? == .Value { text: "connection reset" }
+    assert (try hound.pivot.of_scent("  ")).is_err()
+}
+
+test "every token found is found again by a hunt" (seed: u64, mut random: std.Tape) {
+    let parts = ["job", "_id", "Id", "991", "req_8f2a", "=", ":", "\"", " ", "{", "}", ",", "-", ".", "@", "a", "7", "#", "\\", "\n", "id"]
+    let line = ""
+    for _ in 0..random.pick(24) { line.push(parts[random.pick(parts.len())]) }
+    for t in hound.pivot.tokens(line) {
+        let h = hound.pivot.Hunt.new([t.pivot.clone()])
+        let at: u64 = 0
+        assert h.next(line, mut at).is_some()
+    }
+}

@@ -1,0 +1,186 @@
+namespace hound.hound_tests
+
+fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/logs")?
+    std.sys.write_text(path, text)?
+}
+
+fn query(scent: str, hops: u64 = 2, through: Vec<str> = []) -> hound.trail.Query fails { hound.pivot.BadScent, hound.stamp.BadZone } {
+    hound.trail.Query { scent: hound.pivot.of_scent(scent)?, paths: ["/logs"], hops, through: [hound.pivot.of_scent(t)? for t in through], zone: hound.stamp.Zone.parse("Z")? }
+}
+
+fn at(t: hound.trail.Trail) -> str {
+    std.text.join(["${t.files[f.event.file].name}:${f.event.line}" for f in t.found], " ")
+}
+
+fn fate(t: hound.trail.Trail, label: str) -> Option<hound.trail.Fate> {
+    for s in t.steps { if s.label.eq(label) { return .Some(s.fate.clone()) } }
+    .None
+}
+
+fn story() needs { std.sys.Fs } fails { std.sys.IoError } {
+    put("/logs/nginx.log", "10.0.0.9 - - [23/Dec/2026:12:04:01 +0000] \"POST /checkout\" 200 req=req_8f2a\n10.0.0.8 - - [23/Dec/2026:12:04:02 +0000] \"GET /\" 200 req=req_77bb\n")?
+    put("/logs/worker.log", "2026-12-23 12:04:01,340 job=991 created by req_8f2a\r\n2026-12-23 12:04:02,000 job=1991 other\r\n2026-12-23 12:04:03,902 job=991 FAILED: timeout\r\n    at Worker.run\r\n    at Main.main\r\n2026-12-23 12:04:04,000 job=17 fine\r\n")?
+    put("/logs/api.json", "{\"time\":\"2026-12-23T12:04:02.5Z\",\"job_id\":991,\"msg\":\"retry\"}\n")?
+}
+
+test "hops from a request to its job, across formats, in time order" {
+    provide { std.sys.MemFs } {
+        story()?
+        let t = hound.trail.track(query("req_8f2a")?)
+        assert at(t) == "nginx.log:1 worker.log:1 api.json:1 worker.log:3"
+        assert std.bytes.count_byte(t.found[3].event.text, '\n') == 2
+        assert t.steps[t.found[3].via].label == "job=991"
+        assert t.steps[t.found[0].via].label == "req_8f2a"
+    }
+}
+
+test "zero hops is a search, and says what it left" {
+    provide { std.sys.MemFs } {
+        story()?
+        let t = hound.trail.track(query("req_8f2a", 0)?)
+        assert at(t) == "nginx.log:1 worker.log:1"
+        assert fate(t, "job=991") == .Some(.HopLimit)
+    }
+}
+
+test "the report and the exit status" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        story()?
+        assert hound.run(["track", "req_8f2a", "/logs"]) == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.starts_with("12:04:01.000  nginx.log:1   10.0.0.9")
+        assert out.contains("job=991 FAILED: timeout  (via job=991)\n")
+        assert out.contains("trail:         req_8f2a -> job=991\n")
+        assert out.contains("read as +00:00: worker.log\n")
+        std.sys.Stdio.Capture.clear_stdout()
+        assert hound.run(["track", "req_zzzz9", "/logs"]) == 1
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        assert hound.run(["track", "req_8f2a", "/logs", "/missing"]) == 2
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("/missing: not found")
+        assert hound.run(["track", "req_8f2a", "/logs", "--zone", "nope"]) == 2
+    }
+}
+
+test "every JSON line is valid, whatever the log holds" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/logs")?
+        std.sys.Fs.write("/logs/a.log", b"2026-12-23 12:00:00 req_8f2a \xff\xfe \"q\" \x1b[31m\n")?
+        assert hound.run(["track", "req_8f2a", "/logs", "--json"]) == 0
+        let n: u64 = 0
+        for line in std.sys.Stdio.Capture.stdout_text()?.lines() {
+            let _ = std.json.Cursor.new(line).field("type")?.as_str()?
+            n += 1
+        }
+        assert n >= 2
+    }
+}
+
+test "terminal escapes in a log do not reach the terminal" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/logs")?
+        std.sys.Fs.write("/logs/a.log", b"2026-12-23 12:00:00 req_8f2a \x1b[31m\n")?
+        let _ = hound.run(["track", "req_8f2a", "/logs"])
+        assert !std.sys.Stdio.Capture.stdout_text()?.contains("\u{1b}")
+    }
+}
+
+fn busy_user() needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = ""
+    for i in 0..9 { text.push("2026-12-23 12:00:0$i req=req_000$i user=4242 trace=tr_00aa${i / 5}\n") }
+    put("/logs/a.log", text)?
+}
+
+test "a user shared by many requests is refused even in a tiny log" {
+    provide { std.sys.MemFs } {
+        busy_user()?
+        let t = hound.trail.track(query("req_0002")?)
+        assert fate(t, "user=4242") == .Some(.Shared { lines: 9, rivals: 8, family: "req" })
+        assert fate(t, "tr_00aa0") == .Some(.Followed { lines: 5 })
+    }
+}
+
+test "through overrules the hub rule" {
+    provide { std.sys.MemFs } {
+        busy_user()?
+        let t = hound.trail.track(query("req_0002", 1, ["user=4242"])?)
+        assert t.found.len() == 9
+    }
+}
+
+test "a flooding pivot is counted exactly and adds nothing" {
+    provide { std.sys.MemFs } {
+        let text = "2026-12-23 12:00:00 req_8f2a shard=s1\n"
+        for i in 0..500 { text.push("2026-12-23 12:00:01 tick=x$i shard=s1\n") }
+        put("/logs/a.log", text)?
+        let t = hound.trail.track(query("req_8f2a")?)
+        assert t.found.len() == 1
+        assert fate(t, "shard=s1") == .Some(.Flood { lines: 501 })
+    }
+}
+
+test "a scent that is a hub is shown whole and not hopped from" {
+    provide { std.sys.MemFs } {
+        let text = ""
+        for i in 0..300 { text.push("2026-12-23 12:00:01 host=web1 job=${1000 + i}\n") }
+        put("/logs/a.log", text)?
+        let t = hound.trail.track(query("host=web1")?)
+        assert t.found.len() == 300
+        assert t.steps.len() == 1
+        assert t.steps[0].fate == .Wide { lines: 300 }
+    }
+}
+
+test "prose mentions are reported, not followed" {
+    provide { std.sys.MemFs } {
+        put("/logs/a.log", "2026-12-23 12:00:00 req_8f2a created job 991\n2026-12-23 12:00:01 job=991 done\n")?
+        let t = hound.trail.track(query("req_8f2a")?)
+        assert t.found.len() == 1
+        assert t.mentioned == ["job=991"]
+        assert hound.trail.track(query("req_8f2a", 2, ["job=991"])?).found.len() == 2
+    }
+}
+
+test "the scent is not reported as a mention of itself" {
+    provide { std.sys.MemFs } {
+        put("/logs/a.log", "2026-12-23 12:00:00 Session: 3129_4262 opened\n")?
+        let t = hound.trail.track(query("3129_4262")?)
+        assert t.found.len() == 1 && t.mentioned.is_empty()
+    }
+}
+
+test "binary, empty, missing and unstamped inputs do not end the run" {
+    provide { std.sys.MemFs } {
+        put("/logs/empty.log", "")?
+        std.sys.Fs.write("/logs/z.gz", b"\x1f\x8b\x00req_8f2a")?
+        put("/logs/plain.log", "one\nreq_8f2a two\nthree")?
+        let t = hound.trail.track(query("req_8f2a")?)
+        assert at(t) == "plain.log:2"
+        assert t.found[0].event.when.is_none()
+        assert t.faults.len() == 1 && !t.faults[0].failed
+    }
+}
+
+/// The chunk size is an accident of reading: it must never show in the result.
+test "chunk size does not change what is caught" (seed: u64) {
+    let random = std.tape.fresh(seed)
+    let parts = ["2026-12-23 12:00:00 a job=991\n", "2026-12-23 12:00:01 b\n", "  at job=991 x\n", "  at y\n", "plain\n", "2026-12-23 12:00:02 job=991 job=991\r\n", "\n"]
+    let text = ""
+    for _ in 0..random.pick(20) { text.push(parts[random.pick(parts.len())]) }
+    let chunk = 64 + random.pick(200)
+    provide { std.sys.MemFs } {
+        put("/logs/a.log", text)?
+        let z = hound.stamp.Zone.parse("Z")?
+        let files = hound.logs.find(["/logs"]).files
+        let want = [hound.logs.Wanted { pivot: hound.pivot.of_scent("job=991")?, keep: 1000 }]
+        let whole = hound.logs.sweep(files, want, z)
+        let split = hound.logs.sweep(files, want, z, chunk)
+        assert whole.lines == split.lines
+        // An event longer than a chunk is split, so only its first line is comparable.
+        for e in whole.events {
+            let same = false
+            for s in split.events { if s.event.line == e.event.line && s.event.when == e.event.when { same = true } }
+            assert same
+        }
+    }
+}

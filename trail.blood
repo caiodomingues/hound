@@ -1,0 +1,198 @@
+/// The hops: what gets followed, what does not, and why.
+namespace hound.trail
+
+pub struct Query {
+    pub scent: hound.pivot.Pivot
+    pub paths: Vec<str>
+    pub hops: u64
+    /// Followed whenever the trail meets them, whatever the rules say.
+    pub through: Vec<hound.pivot.Pivot>
+    pub zone: hound.stamp.Zone
+}
+
+/// More lines than this and a pivot names a place, not a piece of work.
+pub const MAX_LINES: u64 = 200
+/// A pivot found through `req_8f2a` but also seen with more than this many other `req` is shared.
+pub const MAX_RIVALS: u64 = 3
+/// Bounds memory: a pass holds at most this many pivots times `MAX_LINES` events.
+priv const MAX_FRONTIER: u64 = 256
+/// Keys that exist to tie many requests into one piece of work, so rivals prove nothing.
+priv const SPANNING_KEYS: [str; 5] = ["trace", "correlation", "transaction", "x_correlation", "traceparent"]
+
+/// What became of a pivot. Reports match on this without a catch-all, so a new outcome cannot be
+/// added without being shown.
+@derive(Eq)
+pub enum Fate {
+    Followed { lines: u64 }
+    /// The scent, or a `through` pivot, over the line limit: its events are shown, but nothing
+    /// found only on them is followed.
+    Wide { lines: u64 }
+    Flood { lines: u64 }
+    /// `rivals` counts other members of `family` seen beside the pivot.
+    Shared { lines: u64, rivals: u64, family: str }
+    HopLimit
+    FrontierFull
+}
+
+pub struct Step {
+    pub label: str
+    /// The step whose events first showed this pivot; `.None` only for the scent, `steps[0]`.
+    pub parent: Option<u64>
+    pub fate: hound.trail.Fate
+}
+
+pub struct Found {
+    pub event: hound.logs.Event
+    /// Index into `Trail.steps`: `Followed` or `Wide`, reached in the fewest hops.
+    pub via: u64
+}
+
+pub struct Trail {
+    pub files: Vec<hound.logs.LogFile>
+    /// Discovery order; a parent always precedes its children.
+    pub steps: Vec<hound.trail.Step>
+    /// In (when, file, line) order, events without a time last.
+    pub found: Vec<hound.trail.Found>
+    /// Keys on followed events whose values are not identifiers.
+    pub ignored: Vec<str>
+    /// Identifiers written only as prose (`job 991`), never followed.
+    pub mentioned: Vec<str>
+    pub faults: Vec<hound.logs.Fault>
+}
+
+/// A pivot seen but not yet judged. It has no events in the trail and can start no hop.
+priv struct Lead {
+    pivot: hound.pivot.Pivot
+    parent: Option<u64>
+    parent_pivot: Option<hound.pivot.Pivot>
+    /// Family of the parent as written on the event that showed this lead. Empty when rivals
+    /// cannot be counted.
+    rival_family: str
+}
+
+priv struct State {
+    trail: hound.trail.Trail
+    seen: Set<hound.pivot.Pivot>
+    /// (file, line) of every event already in the trail.
+    placed: Set<(u64, u64)>
+    mentions: Vec<hound.pivot.Pivot>
+}
+
+pub fn track(q: hound.trail.Query) -> hound.trail.Trail needs { std.sys.Fs } {
+    let logs = hound.logs.find(q.paths)
+    let st = new_state(move logs)
+    st.seen.insert(q.scent.clone())
+    let frontier: Vec<Lead> = [Lead { pivot: q.scent.clone(), parent: .None, parent_pivot: .None, rival_family: "" }]
+    for _ in 0..=q.hops {
+        if frontier.is_empty() || st.trail.files.is_empty() { break }
+        let wanted = [hound.logs.Wanted { pivot: l.pivot.clone(), keep: if trusted(q, l) { std.u64.MAX } else { MAX_LINES } } for l in frontier]
+        let c = hound.logs.sweep(st.trail.files, wanted, q.zone)
+        frontier = settle(mut st, q, frontier, c)
+    }
+    finish(move st, frontier)
+}
+
+priv fn new_state(move logs: hound.logs.Logs) -> State {
+    State {
+        trail: Trail { files: logs.files, steps: [], found: [], ignored: [], mentioned: [], faults: logs.faults },
+        seen: Set.new(), placed: Set.new(), mentions: [],
+    }
+}
+
+priv fn finish(move st: State, unsearched: Vec<Lead>) -> hound.trail.Trail {
+    for l in unsearched { st.trail.steps.push(Step { label: l.pivot.show(), parent: l.parent, fate: .HopLimit }) }
+    for p in st.mentions {
+        let label = p.show()
+        if !st.seen.contains(p) && !st.trail.mentioned.contains(label) { st.trail.mentioned.push(label) }
+    }
+    st.trail.ignored.sort()
+    st.trail.found.sort_by { a, b => order(a.event, b.event) }
+    st.trail
+}
+
+priv fn order(a: hound.logs.Event, b: hound.logs.Event) -> Ordering {
+    let timed = match (a.when, b.when) {
+        (.Some(x), .Some(y)) => x.ns.cmp(y.ns),
+        (.Some(_), .None) => Ordering.Less,
+        (.None, .Some(_)) => Ordering.Greater,
+        (.None, .None) => Ordering.Equal,
+    }
+    if !(timed is .Equal) { return timed }
+    let filed = a.file.cmp(b.file)
+    if !(filed is .Equal) { return filed }
+    a.line.cmp(b.line)
+}
+
+/// Judges the whole frontier at once and returns the next one. Judging only after the pass keeps
+/// the verdict independent of file order. Pure, so hub policy is testable without files.
+priv fn settle(mut st: State, q: hound.trail.Query, frontier: [Lead], c: hound.logs.Catch) -> Vec<Lead> {
+    // A bad file fails again on every pass.
+    for f in c.faults { if !st.trail.faults.contains(f) { st.trail.faults.push(f.clone()) } }
+
+    let base = st.trail.steps.len()
+    for i in 0..frontier.len() {
+        let fate = judge(q, frontier[i], i, c)
+        st.trail.steps.push(Step { label: frontier[i].pivot.show(), parent: frontier[i].parent, fate })
+    }
+
+    let next: Vec<Lead> = []
+    for caught in c.events {
+        let via: Option<u64> = .None
+        let source: Option<u64> = .None
+        for i in caught.by {
+            let followed = st.trail.steps[base + i].fate is .Followed { .. }
+            if via.is_none() && (followed || st.trail.steps[base + i].fate is .Wide { .. }) { via = .Some(i) }
+            if source.is_none() && followed { source = .Some(i) }
+        }
+        let .Some(v) = via else { continue }
+        if !st.placed.insert((caught.event.file, caught.event.line)) { continue }
+        st.trail.found.push(Found { event: caught.event.clone(), via: base + v })
+        if source is .Some(s) { gather(mut st, q, caught.event.text, frontier[s].pivot, base + s, mut next) }
+    }
+    next
+}
+
+priv fn judge(q: hound.trail.Query, l: Lead, index: u64, c: hound.logs.Catch) -> hound.trail.Fate {
+    let lines = c.lines[index]
+    if trusted(q, l) { return if lines > MAX_LINES { .Wide { lines } } else { .Followed { lines } } }
+    if lines > MAX_LINES { return .Flood { lines } }
+    if l.rival_family.is_empty() { return .Followed { lines } }
+    let rivals: Set<hound.pivot.Pivot> = Set.new()
+    for caught in c.events {
+        if !caught.by.contains(index) { continue }
+        for t in hound.pivot.tokens(caught.event.text) {
+            let parent = if l.parent_pivot is .Some(p) { p.eq(t.pivot) } else { false }
+            if !parent && t.family.eq(l.rival_family) { let _ = rivals.insert(t.pivot.clone()) }
+        }
+    }
+    if rivals.len() > MAX_RIVALS { .Shared { lines, rivals: rivals.len(), family: l.rival_family.clone() } } else { .Followed { lines } }
+}
+
+/// Turns the tokens of one followed event into leads, or records why they are not.
+priv fn gather(mut st: State, q: hound.trail.Query, text: [u8], source: hound.pivot.Pivot, step: u64, mut next: Vec<Lead>) {
+    let toks = hound.pivot.tokens(text)
+    let family = ""
+    for t in toks { if t.pivot.eq(source) { family = t.family.clone() } }
+    for t in toks {
+        if st.seen.contains(t.pivot) { continue }
+        if t.weak is .Some(why) && !q.through.contains(t.pivot) {
+            if why is .Mention {
+                let known = if t.pivot is .Keyed { value, .. } { st.seen.contains(.Value { text: value.clone() }) } else { false }
+                if !known { st.mentions.push(t.pivot.clone()) }
+            } else if !st.trail.ignored.contains(t.key) {
+                st.trail.ignored.push(t.key.clone())
+            }
+            continue
+        }
+        st.seen.insert(t.pivot.clone())
+        if next.len() >= MAX_FRONTIER {
+            st.trail.steps.push(Step { label: t.pivot.show(), parent: .Some(step), fate: .FrontierFull })
+            continue
+        }
+        let spanning = false
+        for k in SPANNING_KEYS { if k.eq(t.key) { spanning = true } }
+        next.push(Lead { pivot: t.pivot.clone(), parent: .Some(step), parent_pivot: .Some(source.clone()), rival_family: if spanning { "" } else { family.clone() } })
+    }
+}
+
+priv fn trusted(q: hound.trail.Query, l: Lead) -> bool { l.parent.is_none() || q.through.contains(l.pivot) }

@@ -1,0 +1,221 @@
+/// Output formats. Every `Fate` and every `cut` is visible in both.
+namespace hound.report
+
+priv const FLUSH: u64 = 65_536
+/// Names listed per footer line in text; JSON lists all of them.
+priv const LISTED: u64 = 12
+
+@derive(Copy, Eq)
+pub enum Format { Text, JsonLines }
+
+/// Writes the whole report. A closed pipe ends it quietly.
+pub fn write(t: hound.trail.Trail, zone: hound.stamp.Zone, format: hound.report.Format) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    let layout = Layout.of(t, zone)
+    for i in 0..t.found.len() {
+        match format {
+            .Text => push_event(mut out, t, i, zone, layout),
+            .JsonLines => push_event_json(mut out, t, i),
+        }
+        if out.len() >= FLUSH {
+            if !std.sys.Stdio.write_out_or_broken_pipe(out)? { return }
+            out.clear()
+        }
+    }
+    match format {
+        .Text => push_footer(mut out, t, zone),
+        .JsonLines => push_footer_json(mut out, t),
+    }
+    let _ = std.sys.Stdio.write_out_or_broken_pipe(out)?
+}
+
+@derive(Copy)
+priv struct Layout { dated: bool, width: u64 }
+
+priv fn place(t: hound.trail.Trail, e: hound.logs.Event) -> str { "${t.files[e.file].name}:${e.line}" }
+
+priv fn Layout.of(t: hound.trail.Trail, zone: hound.stamp.Zone) -> Layout {
+    let width: u64 = 0
+    let first: Option<str> = .None
+    let dated = false
+    for f in t.found {
+        width = std.num.max(width, place(t, f.event).len())
+        let .Some(s) = f.event.when else { continue }
+        let day = hound.stamp.day(s, zone)
+        if first is .Some(d) { if !d.eq(day) { dated = true } } else { first = .Some(day) }
+    }
+    Layout { dated, width: std.num.min(width, 40) }
+}
+
+priv fn pad(mut out: std.bytes.Bytes, n: u64) { for _ in 0..n { out.push_byte(' ') } }
+
+/// Log text reaches a terminal here: escape sequences in it must not.
+priv fn push_printable(mut out: std.bytes.Bytes, line: [u8]) {
+    for c in line { out.push_byte(if (c < 32 && c != '\t') || c == 127 { '?' } else { c }) }
+}
+
+priv fn push_event(mut out: std.bytes.Bytes, t: hound.trail.Trail, i: u64, zone: hound.stamp.Zone, l: Layout) {
+    let f = t.found[i]
+    let indent: u64 = if l.dated { 25 } else { 14 }
+    if f.event.when is .Some(s) {
+        if l.dated {
+            out.push_str(hound.stamp.day(s, zone))
+            out.push_byte(' ')
+        }
+        out.push_str(hound.stamp.clock(s, zone))
+        out.push_str("  ")
+    } else {
+        out.push_str("(no time)")
+        pad(mut out, indent - 9)
+    }
+    let at = place(t, f.event)
+    out.push_str(at)
+    pad(mut out, if at.len() < l.width { l.width - at.len() + 2 } else { 2 })
+    let text: [u8] = f.event.text
+    let pos: u64 = 0
+    let first = true
+    while pos < text.len() {
+        let start = pos
+        let end = std.bytes.next_line(text, mut pos)
+        if !first { pad(mut out, indent) }
+        push_printable(mut out, text[start..end])
+        if first && f.via > 0 { out.push_str("  (via ${t.steps[f.via].label})") }
+        out.push_byte('\n')
+        first = false
+    }
+    if f.event.cut > 0 {
+        pad(mut out, indent)
+        out.push_str("[${f.event.cut} more bytes]\n")
+    }
+}
+
+priv fn followed(s: hound.trail.Step) -> bool { s.fate is .Followed { .. } || s.fate is .Wide { .. } }
+
+/// `req_8f2a -> job=991` for the step and everything above it.
+priv fn chain(t: hound.trail.Trail, step: u64) -> str {
+    let out = t.steps[step].label.clone()
+    let at = t.steps[step].parent
+    while at is .Some(p) {
+        out = "${t.steps[p].label} -> $out"
+        at = t.steps[p].parent
+    }
+    out
+}
+
+/// `head`, then `rows` one per line under it.
+priv fn push_rows(mut out: std.bytes.Bytes, head: str, rows: [str]) {
+    for i in 0..rows.len() {
+        if i == 0 { out.push_str(head) } else { pad(mut out, head.len()) }
+        out.push_str(rows[i])
+        out.push_byte('\n')
+    }
+}
+
+/// `head`, then `names` on one line, saying how many were left out.
+priv fn push_names(mut out: std.bytes.Bytes, head: str, names: [str]) {
+    if names.len() == 0 { return }
+    out.push_str(head)
+    for i in 0..std.num.min(LISTED, names.len()) {
+        if i > 0 { out.push_str(", ") }
+        out.push_str(names[i])
+    }
+    if names.len() > LISTED { out.push_str(" and ${names.len() - LISTED} more (--json lists all)") }
+    out.push_byte('\n')
+}
+
+priv fn push_footer(mut out: std.bytes.Bytes, t: hound.trail.Trail, zone: hound.stamp.Zone) {
+    if t.found.len() == 0 { return }
+    let chains: Vec<str> = []
+    let refused: Vec<str> = []
+    let beyond: Vec<str> = []
+    let full: Vec<str> = []
+    for i in 0..t.steps.len() {
+        let s = t.steps[i]
+        match s.fate {
+            .Followed { .. } => {
+                let leaf = true
+                for other in t.steps { if followed(other) && other.parent == .Some(i) { leaf = false } }
+                if leaf { chains.push(chain(t, i)) }
+            },
+            .Wide { lines } => {
+                chains.push(chain(t, i))
+                refused.push("anything found only beside ${s.label} (it is on $lines lines, limit ${hound.trail.MAX_LINES})")
+            },
+            .Flood { lines } => refused.push("${s.label} (on $lines lines, limit ${hound.trail.MAX_LINES})"),
+            .Shared { lines, rivals, family } => refused.push("${s.label} (shared with $rivals other $family; $lines lines)"),
+            .HopLimit => beyond.push(s.label.clone()),
+            .FrontierFull => full.push(s.label.clone()),
+        }
+    }
+    let assumed: Vec<str> = []
+    let untimed: u64 = 0
+    for f in t.found {
+        if f.event.when is .Some(s) {
+            let name = t.files[f.event.file].name
+            if !s.zoned && !assumed.contains(name) { assumed.push(name.clone()) }
+        } else {
+            untimed += 1
+        }
+    }
+    out.push_byte('\n')
+    push_rows(mut out, "trail:         ", chains)
+    push_rows(mut out, "not followed:  ", refused)
+    push_names(mut out, "past --hops:   ", beyond)
+    push_names(mut out, "too many:      ", full)
+    push_names(mut out, "mentioned:     ", t.mentioned)
+    push_names(mut out, "ignored keys:  ", t.ignored)
+    push_names(mut out, "read as ${zone.show()}: ", assumed)
+    if untimed > 0 { out.push_str("no time:       $untimed events, listed last\n") }
+}
+
+priv fn push_key(mut out: std.bytes.Bytes, key: str) { out.push_str(",\"$key\":") }
+
+priv fn push_text(mut out: std.bytes.Bytes, key: str, value: str) {
+    push_key(mut out, key)
+    std.json.push_str(mut out, value)
+}
+
+priv fn push_event_json(mut out: std.bytes.Bytes, t: hound.trail.Trail, i: u64) {
+    let f = t.found[i]
+    out.push_str("{\"type\":\"event\"")
+    if f.event.when is .Some(s) {
+        push_text(mut out, "time", std.time.format_rfc3339(std.time.Timestamp { ns: s.ns }))
+        if !s.zoned { out.push_str(",\"zone_assumed\":true") }
+    }
+    push_text(mut out, "file", t.files[f.event.file].path)
+    out.push_str(",\"line\":${f.event.line}")
+    push_text(mut out, "via", t.steps[f.via].label)
+    push_text(mut out, "text", std.text.from_utf8_lossy(f.event.text))
+    if f.event.cut > 0 { out.push_str(",\"cut_bytes\":${f.event.cut}") }
+    out.push_str("}\n")
+}
+
+priv fn push_footer_json(mut out: std.bytes.Bytes, t: hound.trail.Trail) {
+    for s in t.steps {
+        out.push_str("{\"type\":\"pivot\"")
+        push_text(mut out, "pivot", s.label)
+        if s.parent is .Some(p) { push_text(mut out, "from", t.steps[p].label) }
+        match s.fate {
+            .Followed { lines } => out.push_str(",\"fate\":\"followed\",\"lines\":$lines"),
+            .Wide { lines } => out.push_str(",\"fate\":\"wide\",\"lines\":$lines"),
+            .Flood { lines } => out.push_str(",\"fate\":\"flood\",\"lines\":$lines"),
+            .Shared { lines, rivals, family } => {
+                out.push_str(",\"fate\":\"shared\",\"lines\":$lines,\"rivals\":$rivals")
+                push_text(mut out, "family", family)
+            },
+            .HopLimit => out.push_str(",\"fate\":\"hop_limit\""),
+            .FrontierFull => out.push_str(",\"fate\":\"frontier_full\""),
+        }
+        out.push_str("}\n")
+    }
+    for m in t.mentioned {
+        out.push_str("{\"type\":\"mentioned\"")
+        push_text(mut out, "pivot", m)
+        out.push_str("}\n")
+    }
+    for k in t.ignored {
+        out.push_str("{\"type\":\"ignored\"")
+        push_text(mut out, "key", k)
+        out.push_str("}\n")
+    }
+}

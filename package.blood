@@ -1,0 +1,7 @@
+Package {
+    name: "hound"
+    version: "0.1.0"
+    toolchain: "0.0.19"
+    entry: "hound.main"
+    deps: [Dep { name: "regex", source: .Blood }, Dep { name: "walk", source: .Blood, caps: [.Env, .Fs], allow_ffi: true }]
+}

@@ -1,0 +1,49 @@
+namespace hound
+
+@derive(cli.Command)
+@cli.Command(name: "hound")
+pub enum Hound {
+    @cli.Command(help: "Follow a scent through log files and print one timeline")
+    Track {
+        @cli.Command(positional: true, help: "Request id, e-mail, IP, key=value or any literal")
+        scent: str,
+        @cli.Command(positional: true, help: "Log files or directories (default: the current one)")
+        paths: Vec<str>,
+        @cli.Command(help: "How many identifiers away from the scent to go", default: "2")
+        hops: u64,
+        @cli.Command(help: "Follow this identifier even if hound would not (repeatable)")
+        through: Vec<str>,
+        @cli.Command(help: "Offset for times without a zone, and for display", default: "+00:00")
+        zone: str,
+        @cli.Command(help: "Print one JSON object per line")
+        json: bool,
+    },
+}
+
+/// Grep's convention: 0 found, 1 nothing found, 2 when an input could not be read or was misused.
+pub fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        let .Track { scent, paths, hops, through, zone, json } = cli.parse<hound.Hound>(args)?
+        let z = hound.stamp.Zone.parse(zone)?
+        let allowed: Vec<hound.pivot.Pivot> = []
+        for t in through { allowed.push(hound.pivot.of_scent(t)?) }
+        let t = hound.trail.track(hound.trail.Query {
+            scent: hound.pivot.of_scent(scent)?, paths: if paths.is_empty() { ["."] } else { paths.clone() },
+            hops, through: allowed, zone: z,
+        })
+        let failed = false
+        for f in t.faults {
+            std.sys.Stdio.eprintln("hound: ${f.path}: ${f.why}")
+            if f.failed { failed = true }
+        }
+        hound.report.write(t, z, if json { .JsonLines } else { .Text })?
+        if failed { 2 } else if t.found.len() > 0 { 0 } else { 1 }
+    } catch {
+        std.sys.IoError { .. } => { std.sys.Stdio.eprintln("hound: cannot write the report"); 2 },
+        hound.stamp.BadZone { text } => { std.sys.Stdio.eprintln("hound: bad --zone '$text', want +HH:MM"); 2 },
+        hound.pivot.BadScent { why } => { std.sys.Stdio.eprintln("hound: $why"); 2 },
+        u => cli.report(u),
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } { run(std.os.args()) }

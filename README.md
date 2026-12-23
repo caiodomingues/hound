@@ -1,0 +1,67 @@
+# hound
+
+Follows an identifier through log files and prints one timeline. When a line that carries your
+identifier also carries another one, hound follows that one too.
+
+```
+$ hound track req_8f2a ./logs
+12:04:01.000  nginx.log:1   10.0.0.9 - - [23/Dec/2026:12:04:01 +0000] "POST /checkout" 200 req=req_8f2a
+12:04:01.340  worker.log:1  2026-12-23 12:04:01,340 job=991 created by req_8f2a
+12:04:02.500  api.json:1    {"time":"2026-12-23T12:04:02.5Z","job_id":991,"msg":"retry"}  (via job=991)
+12:04:03.902  worker.log:3  2026-12-23 12:04:03,902 job=991 FAILED: timeout  (via job=991)
+                  at Worker.run
+
+trail:         req_8f2a -> job=991
+ignored keys:  ip, msg
+read as +00:00: worker.log
+```
+
+Written in [Blood](https://blood-lang.org) 0.0.19, which is pre-alpha. Runs on Windows and Linux x86-64
+(a CPU with AVX2).
+
+## Use
+
+```
+hound track job=991 api.log worker.log          # also finds "job_id":991, jobId="991" and job 991
+hound track req_8f2a ./logs --hops 0            # search only, no hops (default: 2)
+hound track req_8f2a ./logs --through user=42   # follow something hound would refuse
+hound track req_8f2a ./logs --zone -03:00       # for times without a zone, and for display
+hound track req_8f2a ./logs --json              # one JSON object per line, times in UTC
+```
+
+Exit status: 0 found, 1 nothing found, 2 an input could not be read or an argument is wrong.
+
+## What it follows
+
+- **Followed:** UUIDs, long hex, prefixed ids (`req_8f2a`), e-mails, and `key=value` pairs whose value
+  has a digit.
+- **Not followed, listed as `ignored keys`:** words, durations, and keys that name a place or a
+  quantity (`host`, `ip`, `status`).
+- **Not followed, listed as `mentioned`:** ids written as prose, such as `job 991`.
+- **Refused as shared:** an identifier on more than 200 lines, or seen beside more than 3 other
+  identifiers of the kind that led to it. `user=42` appearing with many `req` is the usual case.
+  `trace` and `correlation` ids are exempt from the second rule.
+
+Everything not followed is printed with its reason. Unstamped lines belong to the event above them.
+
+## Limits
+
+- Compressed, binary and UTF-16 files are skipped with a note. `>` in Windows PowerShell 5.1 writes UTF-16.
+- A scent that is itself on millions of lines keeps all of them in memory to sort them.
+- An event shows at most 16 KiB of text.
+- `req=17` and `request_id=17` are different keys.
+
+## Build
+
+The compiler has no Windows release yet, so it runs in Linux or WSL and cross-compiles. It needs
+Blood 0.0.19 and Clang 16+ with `lld-link`, plus the MSVC and Windows SDK libraries named in `LIB`.
+
+```
+sh scripts/blood.sh test
+sh scripts/blood.sh check
+sh scripts/blood.sh build     # dist/hound and dist/hound.exe
+```
+
+The script reads `~/.local/blood-env` if it exists; set `PATH`, `BLOOD_CC` and `LIB` there.
+
+Design and rejected alternatives: [docs/design.md](docs/design.md).

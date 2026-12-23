@@ -1,0 +1,164 @@
+/// When a line happened. Knows every timestamp format; nothing else does.
+namespace hound.stamp
+
+pub struct BadZone { pub text: str }
+
+@derive(Copy, Eq)
+pub struct Zone { priv east_s: i64 }
+
+/// `zoned` is false when the line named no zone and a `Zone` was assumed.
+@derive(Copy, Eq)
+pub struct Stamp { pub ns: i64, pub zoned: bool }
+
+/// How far into a line a plain timestamp may start: room for `[`, a level or a container name.
+priv const WINDOW: u64 = 40
+/// Access logs put the client, identity and user before the time.
+priv const CLF_WINDOW: u64 = 256
+
+pub fn Zone.parse(text: str) -> hound.stamp.Zone fails { hound.stamp.BadZone } {
+    if zone_at(text, 0) is .Some(z) && z.1 == text.len() { return Zone { east_s: z.0 } }
+    fail hound.stamp.BadZone { text: text.clone() }
+}
+
+pub fn Zone.show(z: hound.stamp.Zone) -> str {
+    let s = if z.east_s < 0 { 0 - z.east_s } else { z.east_s }
+    let sign = if z.east_s < 0 { "-" } else { "+" }
+    "$sign${two(s / 3600)}:${two(s % 3600 / 60)}"
+}
+
+priv fn two(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+priv fn digits(d: [u8], at: u64, n: u64) -> Option<i64> {
+    if at + n > d.len() { return .None }
+    let v: i64 = 0
+    for c in d[at..at + n] {
+        if c < '0' || c > '9' { return .None }
+        v = v * 10 + (c - '0').to_i64()
+    }
+    .Some(v)
+}
+
+priv fn at_is(d: [u8], at: u64, c: u8) -> bool { at < d.len() && d[at] == c }
+
+/// `Z`, `+HH:MM` or `+HHMM` at `at`: seconds east, and the offset after it.
+priv fn zone_at(d: [u8], at: u64) -> Option<(i64, u64)> {
+    if at_is(d, at, 'Z') { return .Some((0, at + 1)) }
+    let minus = at_is(d, at, '-')
+    if !minus && !at_is(d, at, '+') { return .None }
+    let .Some(h) = digits(d, at + 1, 2) else { return .None }
+    let m_at = if at_is(d, at + 3, ':') { at + 4 } else { at + 3 }
+    let .Some(m) = digits(d, m_at, 2) else { return .None }
+    if h > 14 || m > 59 { return .None }
+    let s = h * 3600 + m * 60
+    .Some((if minus { 0 - s } else { s }, m_at + 2))
+}
+
+/// Nanoseconds as if UTC. The year bound keeps every result inside `i64`.
+priv fn civil(y: i64, mo: i64, day: i64, h: i64, mi: i64, s: i64) -> Option<i64> {
+    if y < 1970 || y > 2200 || mo < 1 || mo > 12 || day < 1 || day > 31 || h > 23 || mi > 59 || s > 60 { return .None }
+    let .Some(month) = std.time.Month.check(mo.to_u8()) else { return .None }
+    let .Some(dom) = std.time.Day.check(day.to_u8()) else { return .None }
+    let date = try { std.time.date(y.to_i32(), month, dom)? } catch { std.Malformed { .. } => { return .None } }
+    .Some((std.time.days_from_civil(date) * 86400 + h * 3600 + mi * 60 + s) * 1_000_000_000)
+}
+
+/// `HH:MM:SS[.,]frac` at `at`: hour, minute, second, nanoseconds, and the offset after it.
+priv fn clock_at(d: [u8], at: u64) -> Option<(i64, i64, i64, i64, u64)> {
+    if !at_is(d, at + 2, ':') || !at_is(d, at + 5, ':') { return .None }
+    let .Some(h) = digits(d, at, 2) else { return .None }
+    let .Some(m) = digits(d, at + 3, 2) else { return .None }
+    let .Some(s) = digits(d, at + 6, 2) else { return .None }
+    let i = at + 8
+    let ns: i64 = 0
+    if (at_is(d, i, '.') || at_is(d, i, ',')) && digits(d, i + 1, 1).is_some() {
+        i += 1
+        let scale: i64 = 100_000_000
+        while digits(d, i, 1) is .Some(v) {
+            ns += v * scale
+            scale /= 10
+            i += 1
+        }
+    }
+    .Some((h, m, s, ns, i))
+}
+
+/// `YYYY-MM-DD` or `YYYY/MM/DD`, then `T` or a space, a clock and maybe a zone.
+priv fn iso_at(d: [u8], at: u64, assumed: hound.stamp.Zone) -> Option<hound.stamp.Stamp> {
+    if at + 19 > d.len() { return .None }
+    let sep = d[at + 4]
+    if (sep != '-' && sep != '/') || d[at + 7] != sep || (d[at + 10] != 'T' && d[at + 10] != ' ') { return .None }
+    let .Some(y) = digits(d, at, 4) else { return .None }
+    let .Some(mo) = digits(d, at + 5, 2) else { return .None }
+    let .Some(day) = digits(d, at + 8, 2) else { return .None }
+    let .Some(c) = clock_at(d, at + 11) else { return .None }
+    let .Some(base) = civil(y, mo, day, c.0, c.1, c.2) else { return .None }
+    let zone = zone_at(d, c.4)
+    let east = if zone is .Some(z) { z.0 } else { assumed.east_s }
+    .Some(Stamp { ns: base + c.3 - east * 1_000_000_000, zoned: zone.is_some() })
+}
+
+/// `23/Dec/2026:12:04:01 +0000` at `at`.
+priv fn clf_at(d: [u8], at: u64) -> Option<hound.stamp.Stamp> {
+    if at + 26 > d.len() || d[at + 2] != '/' || d[at + 6] != '/' || d[at + 11] != ':' || d[at + 20] != ' ' { return .None }
+    let names = "JanFebMarAprMayJunJulAugSepOctNovDec"
+    let m = std.bytes.find(names, 0, names.len(), d[at + 3..at + 6])
+    if m >= names.len() || m % 3 != 0 { return .None }
+    let .Some(day) = digits(d, at, 2) else { return .None }
+    let .Some(y) = digits(d, at + 7, 4) else { return .None }
+    let .Some(c) = clock_at(d, at + 12) else { return .None }
+    let .Some(z) = zone_at(d, at + 21) else { return .None }
+    let .Some(base) = civil(y, (m / 3).to_i64() + 1, day, c.0, c.1, c.2) else { return .None }
+    .Some(Stamp { ns: base - z.0 * 1_000_000_000, zoned: true })
+}
+
+/// Epoch seconds, milliseconds, microseconds or nanoseconds, told apart by magnitude.
+priv fn epoch(v: f64) -> Option<i64> {
+    if v < 1.0e8 || v > 7.0e18 { return .None }
+    let ns = if v < 1.0e11 { v * 1.0e9 } else if v < 1.0e14 { v * 1.0e6 } else if v < 1.0e17 { v * 1.0e3 } else { v }
+    if ns > 7.0e18 { return .None }
+    // Doubles carry microseconds at this size, not nanoseconds.
+    .Some((ns / 1000.0).to_i64() * 1000)
+}
+
+priv fn in_json(line: [u8], assumed: hound.stamp.Zone) -> Option<hound.stamp.Stamp> {
+    try {
+        let c = std.json.Cursor.new(line)
+        for key in ["time", "timestamp", "@timestamp", "ts", "datetime"] {
+            let .Some(v) = c.opt_field(key)? else { continue }
+            match v.kind()? {
+                .Str => { return iso_at(v.as_str_raw()?, 0, assumed) }
+                .Number => { return if epoch(v.as_f64()?) is .Some(ns) { .Some(Stamp { ns, zoned: true }) } else { .None } }
+                _ => {}
+            }
+        }
+        .None
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+/// The stamp heading `line`, or `.None` for a line that continues the event above it.
+///
+/// Indented lines never start an event: a date inside a stack trace is not a new event.
+pub fn read(line: [u8], assumed: hound.stamp.Zone) -> Option<hound.stamp.Stamp> {
+    if line.len() < 19 || line[0] == ' ' || line[0] == '\t' { return .None }
+    if line[0] == '{' { return in_json(line, assumed) }
+    for i in 0..std.num.min(WINDOW, line.len()) {
+        if line[i] < '0' || line[i] > '9' || (i > 0 && line[i - 1] >= '0' && line[i - 1] <= '9') { continue }
+        if iso_at(line, i, assumed) is .Some(s) { return .Some(s) }
+    }
+    let end = std.num.min(CLF_WINDOW, line.len())
+    let open = std.bytes.find_byte(line, 0, end, '[')
+    if open < end { clf_at(line, open + 1) } else { .None }
+}
+
+priv fn civil_in(s: hound.stamp.Stamp, zone: hound.stamp.Zone) -> std.time.DateTime { std.time.at_offset(std.time.Timestamp { ns: s.ns }, zone.east_s) }
+
+/// `YYYY-MM-DD` in `zone`.
+pub fn day(s: hound.stamp.Stamp, zone: hound.stamp.Zone) -> str { std.time.format_civil(civil_in(s, zone), "%F") }
+
+/// `HH:MM:SS.mmm` in `zone`.
+pub fn clock(s: hound.stamp.Stamp, zone: hound.stamp.Zone) -> str {
+    let nanos = std.time.format_civil(civil_in(s, zone), "%T.%N")
+    nanos[0..12].clone()
+}
