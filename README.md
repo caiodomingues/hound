@@ -36,7 +36,7 @@ Exit status: 0 found, 1 nothing found, 2 an input could not be read or an argume
 - **Followed:** UUIDs, long hex, prefixed ids (`req_8f2a`), e-mails, and `key=value` pairs whose value
   has a digit.
 - **Not followed, listed as `ignored keys`:** words, durations, and keys that name a place or a
-  quantity (`host`, `ip`, `status`).
+  quantity (`host`, `client_ip`, `status_code`, `duration_ms`).
 - **Not followed, listed as `mentioned`:** ids written as prose, such as `job 991`.
 - **Refused as shared:** an identifier on more than 200 lines, or seen beside more than 3 other
   identifiers of the kind that led to it. `user=42` appearing with many `req` is the usual case.
@@ -44,9 +44,17 @@ Exit status: 0 found, 1 nothing found, 2 an input could not be read or an argume
 
 Everything not followed is printed with its reason. Unstamped lines belong to the event above them.
 
+## What it reads
+
+Plain text, UTF-16 (what `>` writes in Windows PowerShell 5.1) and gzip, so rotated `.gz` logs are
+searched with the live one. Times: ISO 8601, access logs, JSON `time`/`ts` fields, and syslog
+(`Dec 23 12:04:01`), whose missing year is taken from the file's modification date.
+
 ## Limits
 
-- Compressed, binary and UTF-16 files are skipped with a note. `>` in Windows PowerShell 5.1 writes UTF-16.
+- Binary files, including `.zst`, `.xz` and archives such as `.tar.gz`, are skipped with a note.
+- Each hop unpacks every `.gz` again. They are unpacked in parallel; `BLOOD_THREADS` caps the workers.
+- A copy that lost its modification date can give syslog lines the wrong year.
 - A scent that is itself a hub keeps all its lines in memory to sort them: 3.2 million matching lines
   (385 MiB) took 1.4 GB and 7 s.
 - An event shows at most 16 KiB of text.
@@ -61,6 +69,7 @@ Blood 0.0.19 and Clang 16+ with `lld-link`, plus the MSVC and Windows SDK librar
 sh scripts/blood.sh test
 sh scripts/blood.sh check
 sh scripts/blood.sh build     # dist/hound and dist/hound.exe
+sh scripts/blood.sh verify    # all of the above plus lint, in parallel
 ```
 
 The script reads `~/.local/blood-env` if it exists; set `PATH`, `BLOOD_CC` and `LIB` there.

@@ -1,0 +1,105 @@
+/// A file as plain bytes, whatever it is stored as. Owns the encodings; nothing else knows them.
+namespace hound.source
+
+@derive(Copy)
+priv enum Coding { Plain, Gzip, Utf16Little, Utf16Big }
+
+/// Reads forward only. The caller keeps the descriptor and passes the same one every time.
+pub struct Source {
+    /// Bytes on disk to read, and how many are read already.
+    priv len: u64
+    priv at: u64
+    priv coding: hound.source.Coding
+    /// Idle, and holding no buffers, unless `coding` is `Gzip`.
+    priv decoder: std.compress.gzip.Decoder
+    /// The decoder gave less than it was asked for, so it needs input. Its staged byte count does not
+    /// tell: it holds the last bytes back until told that the input ended.
+    priv hungry: bool
+    /// Read but not decoded yet.
+    priv raw: std.bytes.Bytes
+    priv ended: bool
+}
+
+/// The rest of the file is out of reach; what was read before it is good.
+pub struct Damaged { pub why: str }
+
+/// Large, so that a hard disk serving several workers seeks rarely. What one read unpacks to is
+/// handed over in steps.
+priv const COMPRESSED_READ: u64 = 4_194_304
+
+/// Looks at how `fd` is stored. `len` bounds the reading, so a file that grows meanwhile gives the
+/// same bytes every time.
+pub fn Source.new(fd: std.os.Fd, len: u64) -> hound.source.Source needs { std.sys.Fs } fails { std.sys.IoError } {
+    let head = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_at(fd, 0, std.num.min(2, len), mut head)?
+    let coding: Coding = .Plain
+    let at: u64 = 0
+    let magic: [u8] = head
+    if magic.len() == 2 {
+        if magic[0] == 0x1f && magic[1] == 0x8b {
+            coding = .Gzip
+        } else if (magic[0] == 0xff && magic[1] == 0xfe) || (magic[0] == 0xfe && magic[1] == 0xff) {
+            coding = if magic[0] == 0xfe { .Utf16Big } else { .Utf16Little }
+            at = 2
+        }
+    }
+    let decoder = std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: std.u64.MAX })
+    Source { len, at, coding, decoder, hungry: true, raw: std.bytes.Bytes.new(), ended: at >= len }
+}
+
+/// True once every byte has been handed over.
+pub fn Source.is_done(s: hound.source.Source) -> bool { s.ended }
+
+/// Appends about `step` more bytes to `out`; possibly none before the end.
+pub fn Source.fill(mut s: hound.source.Source, fd: std.os.Fd, step: u64, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { std.sys.IoError, hound.source.Damaged } {
+    if s.ended { return }
+    match s.coding {
+        .Plain => {
+            read(fd, mut s.at, s.len, step, mut out)?
+            s.ended = s.at >= s.len
+        },
+        .Gzip => {
+            s.raw.clear()
+            let flushing = s.hungry && s.at >= s.len
+            if !flushing && s.hungry { read(fd, mut s.at, s.len, COMPRESSED_READ, mut s.raw)? }
+            let decoded: Vec<u8> = []
+            let bad: Option<str> = try {
+                if flushing {
+                    let _ = s.decoder.finish_bounded(step, mut decoded)?
+                } else {
+                    let _ = s.decoder.push_bounded(s.raw, step, mut decoded)?
+                }
+                .None
+            } catch { e => .Some("$e") }
+            s.hungry = decoded.len() < step
+            out.push_bytes(decoded)
+            s.ended = bad.is_some() || s.decoder.is_finished()
+            if bad is .Some(what) { fail Damaged { why: "damaged gzip, read only up to the damage ($what)" } }
+        },
+        .Utf16Little | .Utf16Big => {
+            let big = s.coding is .Utf16Big
+            read(fd, mut s.at, s.len, step, mut s.raw)?
+            s.ended = s.at >= s.len
+            let units: Vec<u16> = Vec.with_capacity(s.raw.len() / 2)
+            let bytes: [u8] = s.raw
+            for i in 0..bytes.len() / 2 {
+                let a = bytes[2 * i].to_u16()
+                let b = bytes[2 * i + 1].to_u16()
+                units.push(if big { a << 8 | b } else { b << 8 | a })
+            }
+            // The other half of a pair may be in the next read.
+            if !s.ended && units.len() > 0 && std.utf16.is_high_surrogate(units[units.len() - 1]) { units.truncate(units.len() - 1) }
+            s.raw.consume(units.len() * 2)
+            out.push_bytes(std.utf16.utf16_to_utf8_lossy(units))
+        },
+    }
+}
+
+priv fn read(fd: std.os.Fd, mut at: u64, len: u64, step: u64, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { std.sys.IoError, hound.source.Damaged } {
+    let got = std.sys.Fs.read_at(fd, at, std.num.min(step, len - at), mut out)?
+    if got == 0 && at < len {
+        at = len
+        fail Damaged { why: "shrank while being read" }
+    }
+    at += got
+}

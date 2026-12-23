@@ -79,7 +79,7 @@ priv struct State {
     mentions: Vec<hound.pivot.Pivot>
 }
 
-pub fn track(q: hound.trail.Query) -> hound.trail.Trail needs { std.sys.Fs } {
+pub fn track(q: hound.trail.Query) -> hound.trail.Trail needs { std.sys.Fs, std.tasks.Tasks } {
     let logs = hound.logs.find(q.paths)
     let st = new_state(move logs)
     st.seen.insert(q.scent.clone())

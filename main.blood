@@ -21,7 +21,7 @@ pub enum Hound {
 }
 
 /// Grep's convention: 0 found, 1 nothing found, 2 when an input could not be read or was misused.
-pub fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+pub fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
     try {
         let .Track { scent, paths, hops, through, zone, json } = cli.parse<hound.Hound>(args)?
         let z = hound.stamp.Zone.parse(zone)?
@@ -46,4 +46,6 @@ pub fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     }
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } { run(std.os.args()) }
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } { run(std.os.args()) }
+}

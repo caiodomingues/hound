@@ -102,56 +102,103 @@ pub fn find(paths: Vec<str>) -> hound.logs.Logs needs { std.sys.Fs } {
     Logs { files, faults: logs.faults }
 }
 
-/// One pass over every file. Memory: one chunk (more only for a longer line), plus the events of
-/// at most `keep` lines per wanted pivot.
-pub fn sweep(files: [hound.logs.LogFile], wanted: [hound.logs.Wanted], zone: hound.stamp.Zone, chunk: u64 = CHUNK) -> hound.logs.Catch needs { std.sys.Fs } {
+/// What one file gave.
+priv struct Piece { file: u64, events: Vec<hound.logs.Caught>, faults: Vec<hound.logs.Fault> }
+
+/// Which files a worker takes together. Plain files are one job: scanning them is faster than any
+/// disk, and a hard disk read in four places at once gives half its throughput. Unpacking is
+/// slower than the disk, so each `.gz` is a job, the largest first to keep workers busy to the end.
+priv fn jobs(files: [hound.logs.LogFile]) -> Vec<Vec<u64>> {
+    let packed = [i for i in 0..files.len() if files[i].name.ends_with(".gz")]
+    packed.sort_by { a, b => files[b].len.cmp(files[a].len) }
+    let out: Vec<Vec<u64>> = [[i for i in 0..files.len() if !files[i].name.ends_with(".gz")]]
+    for i in packed { out.push([i]) }
+    out
+}
+
+/// One pass over every file. Memory per worker: one chunk (more only for a
+/// longer line), plus the events of at most `keep` lines per wanted pivot and file.
+pub fn sweep(files: [hound.logs.LogFile], wanted: [hound.logs.Wanted], zone: hound.stamp.Zone, chunk: u64 = CHUNK) -> hound.logs.Catch needs { std.sys.Fs, std.tasks.Tasks } {
     let hunt = hound.pivot.Hunt.new([w.pivot.clone() for w in wanted])
-    let c = Catch { events: [], lines: [0 for _ in wanted], faults: [] }
-    for i in 0..files.len() {
-        if hunt.is_empty() { break }
-        try {
-            sweep_file(files[i], i, mut hunt, wanted, hound.stamp.Context { zone, until: files[i].written }, chunk, mut c)?
-        } catch {
-            std.sys.IoError { kind, .. } => c.faults.push(Fault { path: files[i].path.clone(), why: why_failed(kind), failed: true }),
+    // Shared, so that a pivot flooding in one file is dropped in all of them.
+    let totals = std.sync.Mutex.new([0 for _ in wanted])
+    let done = std.tasks.par_map_dynamic(jobs(files), 1) { job =>
+        [sweep_file(files[i], i, hunt, wanted, hound.stamp.Context { zone, until: files[i].written }, chunk, totals) for i in job]
+    }
+    let pieces: Vec<Piece> = []
+    for d in move done { for p in move d { pieces.push(p) } }
+    pieces.sort_by { a, b => a.file.cmp(b.file) }
+
+    let c = Catch { events: [], lines: std.sync.Mutex.into_inner(move totals), faults: [] }
+    for p in move pieces {
+        for f in p.faults { c.faults.push(f.clone()) }
+        for e in move p.events {
+            // A file knows only its own count, so it may have kept events of a pivot that flooded.
+            let hold = false
+            for w in e.by { if c.lines[w] <= wanted[w].keep { hold = true } }
+            if hold { c.events.push(e) }
         }
     }
     c
 }
 
-priv fn sweep_file(f: hound.logs.LogFile, index: u64, mut hunt: hound.pivot.Hunt, wanted: [hound.logs.Wanted], assumed: hound.stamp.Context, chunk: u64, mut c: hound.logs.Catch) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let fd = std.sys.Fs.open(f.path, .Read)?
-    defer std.sys.Fs.close_quiet(move fd)
-    let buf = std.bytes.Bytes.new()
-    let at: u64 = 0
-    let line: u64 = 1
-    let open: Option<hound.stamp.Stamp> = .None
-    while at < f.len && !hunt.is_empty() {
-        let got = std.sys.Fs.read_at(fd, at, std.num.min(chunk, f.len - at), mut buf)?
-        if got == 0 {
-            c.faults.push(Fault { path: f.path.clone(), why: "shrank while being read", failed: true })
-            at = f.len
-        }
-        if at == 0 {
-            let head = std.num.min(SNIFF, buf.len())
-            if std.bytes.find_byte(buf, 0, head, 0) < head {
-                c.faults.push(Fault { path: f.path.clone(), why: "skipped: binary, compressed or UTF-16", failed: false })
-                return
+priv fn sweep_file(f: hound.logs.LogFile, index: u64, all: hound.pivot.Hunt, wanted: [hound.logs.Wanted], assumed: hound.stamp.Context, chunk: u64, totals: std.sync.Mutex<Vec<u64>>) -> Piece needs { std.sys.Fs } {
+    let piece = Piece { file: index, events: [], faults: [] }
+    try {
+        let fd = std.sys.Fs.open(f.path, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let source = hound.source.Source.new(fd, f.len)?
+        let hunt = all.without(flooded(wanted, totals, []))
+        let buf = std.bytes.Bytes.new()
+        let sniffed = false
+        let line: u64 = 1
+        let open: Option<hound.stamp.Stamp> = .None
+        while !source.is_done() && !hunt.is_empty() {
+            try { source.fill(fd, chunk, mut buf)? } catch {
+                hound.source.Damaged { why } => piece.faults.push(Fault { path: f.path.clone(), why, failed: true }),
+                std.sys.IoError { kind, .. } => {
+                    piece.faults.push(Fault { path: f.path.clone(), why: why_failed(kind), failed: true })
+                    return piece
+                },
             }
+            if !sniffed && buf.len() > 0 {
+                sniffed = true
+                let head = std.num.min(SNIFF, buf.len())
+                if std.bytes.find_byte(buf, 0, head, 0) < head {
+                    piece.faults.push(Fault { path: f.path.clone(), why: "skipped: not a text file", failed: false })
+                    return piece
+                }
+            }
+            let done = if source.is_done() { buf.len() } else { complete(buf, assumed) }
+            if done == 0 {
+                if buf.len() < MAX_BUFFER { continue }
+                done = buf.len()
+            }
+            let whole = buf.view_range(0, done)
+            let lines: Vec<u64> = [0 for _ in wanted]
+            collect(whole, index, line, open, hunt, wanted, assumed, mut lines, mut piece.events)
+            let over = flooded(wanted, totals, lines)
+            if !over.is_empty() { hunt = hunt.without(over) }
+            let first = hound.stamp.read(whole[0..line_end(whole, 0)], assumed)
+            if first.is_some() { open = first }
+            line += std.bytes.count_byte(whole, '\n')
+            buf.consume(done)
         }
-        at += got
-        let done = if at >= f.len { buf.len() } else { complete(buf, assumed) }
-        if done == 0 {
-            if buf.len() < MAX_BUFFER { continue }
-            done = buf.len()
+    } catch {
+        std.sys.IoError { kind, .. } => piece.faults.push(Fault { path: f.path.clone(), why: why_failed(kind), failed: true }),
+    }
+    piece
+}
+
+/// Adds `lines`, which may be empty, to the totals, and names the pivots now past their limit.
+priv fn flooded(wanted: [hound.logs.Wanted], totals: std.sync.Mutex<Vec<u64>>, lines: [u64]) -> Vec<u64> {
+    totals.with { mut t =>
+        let over: Vec<u64> = []
+        for p in 0..wanted.len() {
+            if lines.len() > 0 { t[p] += lines[p] }
+            if t[p] > wanted[p].keep { over.push(p) }
         }
-        let whole = buf.view_range(0, done)
-        collect(whole, index, line, open, hunt, wanted, assumed, mut c)
-        let over = [p for p in 0..wanted.len() if c.lines[p] > wanted[p].keep]
-        if !over.is_empty() { hunt = hunt.without(over) }
-        let first = hound.stamp.read(whole[0..line_end(whole, 0)], assumed)
-        if first.is_some() { open = first }
-        line += std.bytes.count_byte(whole, '\n')
-        buf.consume(done)
+        over
     }
 }
 
@@ -174,9 +221,10 @@ priv fn line_start(d: [u8], at: u64) -> u64 { if std.bytes.rfind_byte(d[0..at], 
 /// Offset of the line break ending the line at `at`, or the end of `d`.
 priv fn line_end(d: [u8], at: u64) -> u64 { std.bytes.find_byte(d, at, d.len(), '\n') }
 
-/// Adds to `c` every event of `d` that carries a wanted pivot. `line` numbers the first line of
+/// Adds to `events` every event of `d` that carries a wanted pivot, and to `lines` how many lines
+/// carry each. `line` numbers the first line of
 /// `d`; `open` is the stamp of an event begun before it.
-priv fn collect(d: [u8], file: u64, line: u64, open: Option<hound.stamp.Stamp>, hunt: hound.pivot.Hunt, wanted: [hound.logs.Wanted], assumed: hound.stamp.Context, mut c: hound.logs.Catch) {
+priv fn collect(d: [u8], file: u64, line: u64, open: Option<hound.stamp.Stamp>, hunt: hound.pivot.Hunt, wanted: [hound.logs.Wanted], assumed: hound.stamp.Context, mut lines: Vec<u64>, mut events: Vec<hound.logs.Caught>) {
     let pos: u64 = 0
     let floor: u64 = 0
     let counted: u64 = 0
@@ -210,7 +258,7 @@ priv fn collect(d: [u8], file: u64, line: u64, open: Option<hound.stamp.Stamp>, 
             for p in hit.pivots {
                 if !on_line.contains(p) {
                     on_line.push(p)
-                    c.lines[p] += 1
+                    lines[p] += 1
                 }
                 if !by.contains(p) { by.push(p) }
             }
@@ -223,13 +271,13 @@ priv fn collect(d: [u8], file: u64, line: u64, open: Option<hound.stamp.Stamp>, 
         floor = end
         pos = end
         let hold = false
-        for p in by { if c.lines[p] <= wanted[p].keep { hold = true } }
+        for p in by { if lines[p] <= wanted[p].keep { hold = true } }
         if !hold { continue }
         let stop = end
         while stop > start && (d[stop - 1] == '\n' || d[stop - 1] == '\r') { stop -= 1 }
         let kept = std.num.min(stop, start + MAX_EVENT)
         let text = std.bytes.Bytes.with_capacity(kept - start)
         text.push_bytes(d[start..kept])
-        c.events.push(Caught { event: Event { file, line: number, when, text, cut: stop - kept }, by })
+        events.push(Caught { event: Event { file, line: number, when, text, cut: stop - kept }, by })
     }
 }

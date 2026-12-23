@@ -12,6 +12,7 @@ identifiers to follow, and showing the user what was not followed.
 |---|---|
 | `pivot` | what an identifier is, its boundaries, and which are worth following |
 | `stamp` | timestamp formats and zones |
+| `source` | how a file is stored: plain, gzip or UTF-16 |
 | `logs` | files, chunks, line numbers, and which lines form one event |
 | `trail` | hops and the hub rule |
 | `report` | text and JSON output |
@@ -29,6 +30,13 @@ same code that extracts tokens. A property test holds the two together.
 on file order. It is refused when it is on more than 200 lines, or appears beside more than 3 rivals of
 the family that led to it. The second test does not depend on log size, so it works on a 30-line file.
 Keys such as `trace` skip it, because joining many requests is their purpose.
+
+A pivot past the line limit is refused whatever its exact count, so the sweep drops it from the search
+at once. Without that, one `status=200` makes every line a candidate for the rest of the pass.
+
+**One plain file at a time, gzip in parallel.** Scanning plain text outruns any disk, and on an idle hard
+disk four concurrent readers got 70 MB/s where one got 125. Warm, four readers save 0.2 s on 670 MB.
+Unpacking is slower than a disk, so there the workers pay off: 63 MB of `.gz` went from 1.4 s to 0.5 s.
 
 **Nothing is dropped silently.** Reports match on `Fate` without a catch-all, so a new outcome does not
 compile until both formats show it.
@@ -56,6 +64,7 @@ index from identifier hashes to events. The rescan was the base by both readings
 
 ## Open
 
-- The limits 200 and 3 are reasoned and have not been tuned on production logs.
+- The limits 200 and 3 held up on 730 MB of logs from two small production servers: they refused users
+  and content shared by many requests. Larger systems are untested.
 - `--follow`: tail with the settled pivots as a fixed `Hunt`; new pivots apply forward only.
-- `.gz`: `sweep_file` only reads forward, so a decompressor fits there.
+- Keeping unpacked `.gz` text between passes, within a memory budget, would make hops over them cheaper.
