@@ -49,7 +49,14 @@ from the middle of the largest plain file. Below 250 MB/s it leaves files whole 
 time; the speed of each job after that decides for the next one. Faster files, cached ones above
 all, are read by all workers.
 
-**Only unpacked text is kept between passes.** Up to 256 MB, and only whole files, with room set aside from the
+**Plain files are asked first.** Unpacking a `.gz` costs far more than reading a plain file, and holding on to
+the unpacked text costs about as much again, since every new page of memory has to be filled. So the trail is
+first followed through the plain files alone. All it searched for there goes into a single pass over the packed
+files, and the real trail then runs on what both passes found. The packed files are read again only for a
+pivot that they alone revealed. The guess never shows in the report: a pivot it asked for in vain is unused.
+
+**Only unpacked text is kept between passes.** And only when the scent is not in the plain files, so that more
+passes are likely. Up to 256 MB, and only whole files, with room set aside from the
 length in the gzip trailer. Plain files are not kept: copying them from the page cache again is cheaper than
 filling new memory once.
 

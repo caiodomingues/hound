@@ -75,46 +75,190 @@ priv struct Lead {
 }
 
 priv struct State {
-    trail: hound.trail.Trail
+    steps: Vec<hound.trail.Step>
     seen: Set<hound.pivot.Pivot>
-    /// (file, line) of every event already in the trail.
-    placed: Set<(u64, u64)>
+    /// The events of the trail, in (file, line) order. A `Map` costs a scent on millions of lines a
+    /// second more.
+    placed: Vec<Placed>
+    ignored: Vec<str>
     mentions: Vec<hound.pivot.Pivot>
+}
+
+/// Where the event of a `Found` is, and its `via`.
+@derive(Copy)
+priv struct Placed { file: u64, line: u64, via: u64 }
+
+/// All that is known about one group of files, so that no pivot is searched for twice in them.
+priv struct Ledger {
+    group: hound.logs.Group
+    /// Whether the group has any files.
+    used: bool
+    /// The pivots searched for, and where each is in `lines`.
+    index: Map<hound.pivot.Pivot, u64>
+    lines: Vec<u64>
+    /// In (file, line) order. A mark's `pivot` is an index into `lines`.
+    events: Vec<hound.logs.Caught>
+    faults: Vec<hound.logs.Fault>
+    shelf: hound.logs.Shelf
+}
+
+/// An event of a ledger.
+@derive(Copy)
+priv struct Sight { ledger: u64, event: u64 }
+
+/// What the ledgers say about a frontier.
+priv struct Answer {
+    /// Parallel to the frontier.
+    lines: Vec<u64>
+    /// Every event with a pivot of the frontier, in (file, line) order.
+    sights: Vec<Sight>
+    /// Per ledger, for each of its pivots, where that is in the frontier.
+    slots: Vec<Vec<Option<u64>>>
+}
+
+/// The pivots of the frontier that `marks`, of ledger `ledger`, tell of, in the order they appear.
+priv fn Answer.pivots(a: Answer, ledger: u64, marks: [hound.logs.Mark]) -> Vec<u64> {
+    let on: Vec<hound.logs.Mark> = []
+    for m in marks { if a.slots[ledger][m.pivot] is .Some(i) { on.push(hound.logs.Mark { pivot: i, at: m.at }) } }
+    if on.len() > 1 { on.sort_by { x, y => if x.at == y.at { x.pivot.cmp(y.pivot) } else { x.at.cmp(y.at) } } }
+    [m.pivot for m in on]
 }
 
 pub fn track(q: hound.trail.Query) -> hound.trail.Trail needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
     let logs = hound.logs.find(q.paths, q.window)
-    let st = new_state(move logs)
+    let books: Vec<Ledger> = [open_ledger(logs.files, .Plain), open_ledger(logs.files, .Packed)]
+    // Unpacking is slow, and so is keeping what was unpacked. A trail through the plain files alone
+    // tells most of what the full one will ask, and one pass over the packed files can answer all of it.
+    if q.hops > 0 && books[0].used && books[1].used {
+        let _ = walk(q, logs.files, mut books, 1)
+        let known = books[0].index.keys()
+        // A scent found only in packed files leads to more passes over them.
+        let keep = books[0].events.is_empty()
+        ask(mut books[1], q, logs.files, known, keep)
+    }
+    let st = walk(q, logs.files, mut books, 2)
+    finish(move st, move logs, move books)
+}
+
+priv fn open_ledger(files: [hound.logs.LogFile], group: hound.logs.Group) -> Ledger {
+    let used = false
+    for f in files { if f.is_in(group) { used = true } }
+    Ledger { group, used, index: Map.new(), lines: [], events: [], faults: [], shelf: hound.logs.Shelf.new() }
+}
+
+/// Follows the trail through the first `count` of `books`.
+priv fn walk(q: hound.trail.Query, files: [hound.logs.LogFile], mut books: Vec<Ledger>, count: u64) -> State needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    let st = State { steps: [], seen: Set.new(), placed: [], ignored: [], mentions: [] }
     st.seen.insert(q.scent.clone())
     let frontier: Vec<Lead> = [Lead { pivot: q.scent.clone(), parent: .None, parent_pivot: .None, rival_family: "" }]
-    let shelf = hound.logs.Shelf.new()
     for hop in 0..=q.hops {
-        if frontier.is_empty() || st.trail.files.is_empty() { break }
-        let wanted = [hound.logs.Wanted { pivot: l.pivot.clone(), keep: if trusted(q, l) { std.u64.MAX } else { MAX_LINES } } for l in frontier]
-        // Only the first pass surely reads everything: later ones may stop once every pivot flooded.
-        let c = hound.logs.sweep(st.trail.files, wanted, q.zone, q.window, hound.logs.CHUNK, hound.logs.PART, shelf, if hop == 0 && q.hops > 0 { hound.logs.KEEP } else { 0 })
-        if hop == 0 { shelf = std.mem.replace(mut c.shelf, hound.logs.Shelf.new()) }
-        frontier = settle(mut st, q, frontier, move c)
+        if frontier.is_empty() || files.is_empty() { break }
+        let pivots = [l.pivot.clone() for l in frontier]
+        for i in 0..count { ask(mut books[i], q, files, pivots, hop < q.hops && books[i].index.is_empty()) }
+        frontier = settle(mut st, q, frontier, books, answer(books, count, pivots))
     }
-    finish(move st, frontier)
+    for l in frontier { st.steps.push(Step { label: l.pivot.show(), parent: l.parent, fate: .HopLimit }) }
+    st
 }
 
-priv fn new_state(move logs: hound.logs.Logs) -> State {
-    State {
-        trail: Trail { files: logs.files, steps: [], found: [], ignored: [], mentioned: [], faults: logs.faults, old: logs.old },
-        seen: Set.new(), placed: Set.new(), mentions: [],
+/// Searches the files of `book` for those of `pivots` it does not know yet. `keep` holds on to unpacked text
+/// for later calls.
+priv fn ask(mut book: Ledger, q: hound.trail.Query, files: [hound.logs.LogFile], pivots: [hound.pivot.Pivot], keep: bool) needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    if !book.used { return }
+    let fresh = [p.clone() for p in pivots if !book.index.contains(p)]
+    if fresh.is_empty() { return }
+    let wanted = [hound.logs.Wanted { pivot: p.clone(), keep: if trusted(q, p) { std.u64.MAX } else { MAX_LINES } } for p in fresh]
+    let c = hound.logs.sweep(files, wanted, q.zone, q.window, hound.logs.CHUNK, hound.logs.PART, book.shelf, if keep && book.group is .Packed { hound.logs.KEEP } else { 0 }, book.group)
+    if keep { book.shelf = std.mem.replace(mut c.shelf, hound.logs.Shelf.new()) }
+    let base = book.lines.len()
+    for i in 0..fresh.len() {
+        book.index.insert(fresh[i].clone(), base + i)
+        book.lines.push(c.lines[i])
     }
+    for f in c.faults { if !book.faults.contains(f) { book.faults.push(f.clone()) } }
+    add(mut book.events, std.mem.replace(mut c.events, []), base)
 }
 
-priv fn finish(move st: State, unsearched: Vec<Lead>) -> hound.trail.Trail {
-    for l in unsearched { st.trail.steps.push(Step { label: l.pivot.show(), parent: l.parent, fate: .HopLimit }) }
+/// Adds `new` to `events`; both are in (file, line) order. The marks of `new` count from `base`.
+priv fn add(mut events: Vec<hound.logs.Caught>, move new: Vec<hound.logs.Caught>, base: u64) {
+    let old = events.len()
+    if old == 0 && base == 0 {
+        events = new
+        return
+    }
+    for c in move new {
+        let marks = [hound.logs.Mark { pivot: m.pivot + base, at: m.at } for m in c.by]
+        if position(events, old, c.event) is .Some(i) {
+            for m in marks { events[i].by.push(m) }
+        } else {
+            events.push(hound.logs.Caught { event: c.event, by: marks })
+        }
+    }
+    if old > 0 && events.len() > old { events.sort_by { a, b => by_place(a.event, b.event) } }
+}
+
+/// Where the event that starts on the line of `e` is among the first `count` of `events`.
+priv fn position(events: [hound.logs.Caught], count: u64, e: hound.logs.Event) -> Option<u64> {
+    search(count) { i => by_place(events[i].event, e) }
+}
+
+/// The index below `count` for which `side` is `.Equal`, given that it goes from `.Less` to `.Greater`.
+priv fn search(count: u64, side: (u64) -> Ordering) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = count
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        match side(mid) {
+            .Less => { lo = mid + 1 },
+            .Greater => { hi = mid },
+            .Equal => { return .Some(mid) },
+        }
+    }
+    .None
+}
+
+priv fn answer(books: [Ledger], count: u64, pivots: [hound.pivot.Pivot]) -> Answer {
+    let a = Answer { lines: [0 for _ in pivots], sights: [], slots: [] }
+    for b in 0..count {
+        let book = books[b]
+        let slots: Vec<Option<u64>> = [.None for _ in book.lines]
+        for i in 0..pivots.len() {
+            let .Some(at) = book.index.lookup(pivots[i]) else { continue }
+            slots[at] = .Some(i)
+            a.lines[i] += book.lines[at]
+        }
+        for e in 0..book.events.len() {
+            let any = false
+            for m in book.events[e].by { if slots[m.pivot].is_some() { any = true } }
+            if any { a.sights.push(Sight { ledger: b, event: e }) }
+        }
+        a.slots.push(slots)
+    }
+    if count > 1 { a.sights.sort_by { x, y => by_place(books[x.ledger].events[x.event].event, books[y.ledger].events[y.event].event) } }
+    a
+}
+
+priv fn finish(move st: State, move logs: hound.logs.Logs, move books: Vec<Ledger>) -> hound.trail.Trail {
+    let t = Trail { files: logs.files, steps: st.steps, found: Vec.with_capacity(st.placed.len()), ignored: st.ignored, mentioned: [], faults: logs.faults, old: logs.old }
     for p in st.mentions {
         let label = p.show()
-        if !st.seen.contains(p) && !st.trail.mentioned.contains(label) { st.trail.mentioned.push(label) }
+        if !st.seen.contains(p) && !t.mentioned.contains(label) { t.mentioned.push(label) }
     }
-    st.trail.ignored.sort()
-    st.trail.found.sort_by { a, b => order(a.event, b.event) }
-    st.trail
+    t.ignored.sort()
+    let faults: Vec<hound.logs.Fault> = []
+    for book in move books {
+        for f in book.faults { faults.push(f.clone()) }
+        let next: u64 = 0
+        for c in move book.events {
+            while next < st.placed.len() && place(st.placed[next].file, st.placed[next].line, c.event.file, c.event.line) is .Less { next += 1 }
+            if next == st.placed.len() { break }
+            if place(st.placed[next].file, st.placed[next].line, c.event.file, c.event.line) is .Equal { t.found.push(Found { event: c.event, via: st.placed[next].via }) }
+        }
+    }
+    faults.sort_by { a, b => std.bytes.cmp(a.path, b.path) }
+    for f in faults { t.faults.push(f.clone()) }
+    t.found.sort_by { a, b => order(a.event, b.event) }
+    t
 }
 
 priv fn order(a: hound.logs.Event, b: hound.logs.Event) -> Ordering {
@@ -125,49 +269,56 @@ priv fn order(a: hound.logs.Event, b: hound.logs.Event) -> Ordering {
         (.None, .None) => Ordering.Equal,
     }
     if !(timed is .Equal) { return timed }
-    let filed = a.file.cmp(b.file)
-    if !(filed is .Equal) { return filed }
-    a.line.cmp(b.line)
+    by_place(a, b)
+}
+
+priv fn by_place(a: hound.logs.Event, b: hound.logs.Event) -> Ordering { place(a.file, a.line, b.file, b.line) }
+
+priv fn place(file: u64, line: u64, other_file: u64, other_line: u64) -> Ordering {
+    if file == other_file { line.cmp(other_line) } else { file.cmp(other_file) }
 }
 
 /// Judges the whole frontier at once and returns the next one. Judging only after the pass keeps
 /// the verdict independent of file order. Pure, so hub policy is testable without files.
-priv fn settle(mut st: State, q: hound.trail.Query, frontier: [Lead], move c: hound.logs.Catch) -> Vec<Lead> {
-    // A bad file fails again on every pass.
-    for f in c.faults { if !st.trail.faults.contains(f) { st.trail.faults.push(f.clone()) } }
-
-    let base = st.trail.steps.len()
+priv fn settle(mut st: State, q: hound.trail.Query, frontier: [Lead], books: [Ledger], a: Answer) -> Vec<Lead> {
+    let base = st.steps.len()
     for i in 0..frontier.len() {
-        let fate = judge(q, frontier[i], i, c)
-        st.trail.steps.push(Step { label: frontier[i].pivot.show(), parent: frontier[i].parent, fate })
+        let fate = judge(q, frontier[i], i, books, a)
+        st.steps.push(Step { label: frontier[i].pivot.show(), parent: frontier[i].parent, fate })
     }
 
     let next: Vec<Lead> = []
-    for caught in move c.events {
+    let before = st.placed.len()
+    for s in a.sights {
+        let event = books[s.ledger].events[s.event].event
         let via: Option<u64> = .None
         let source: Option<u64> = .None
-        for i in caught.by {
-            let followed = st.trail.steps[base + i].fate is .Followed { .. }
-            if via.is_none() && (followed || st.trail.steps[base + i].fate is .Wide { .. }) { via = .Some(i) }
+        for i in a.pivots(s.ledger, books[s.ledger].events[s.event].by) {
+            let followed = st.steps[base + i].fate is .Followed { .. }
+            if via.is_none() && (followed || st.steps[base + i].fate is .Wide { .. }) { via = .Some(i) }
             if source.is_none() && followed { source = .Some(i) }
         }
         let .Some(v) = via else { continue }
-        if !st.placed.insert((caught.event.file, caught.event.line)) { continue }
-        if source is .Some(s) { gather(mut st, q, caught.event.text, frontier[s].pivot, base + s, mut next) }
-        st.trail.found.push(Found { event: caught.event, via: base + v })
+        let known = search(before) { i => place(st.placed[i].file, st.placed[i].line, event.file, event.line) }
+        if known.is_some() { continue }
+        st.placed.push(Placed { file: event.file, line: event.line, via: base + v })
+        if source is .Some(i) { gather(mut st, q, event.text, frontier[i].pivot, base + i, mut next) }
     }
+    if before > 0 && st.placed.len() > before { st.placed.sort_by { x, y => place(x.file, x.line, y.file, y.line) } }
     next
 }
 
-priv fn judge(q: hound.trail.Query, l: Lead, index: u64, c: hound.logs.Catch) -> hound.trail.Fate {
-    let lines = c.lines[index]
-    if trusted(q, l) { return if lines > MAX_LINES { .Wide { lines } } else { .Followed { lines } } }
+priv fn judge(q: hound.trail.Query, l: Lead, index: u64, books: [Ledger], a: Answer) -> hound.trail.Fate {
+    let lines = a.lines[index]
+    if trusted(q, l.pivot) { return if lines > MAX_LINES { .Wide { lines } } else { .Followed { lines } } }
     if lines > MAX_LINES { return .Flood }
     if l.rival_family.is_empty() { return .Followed { lines } }
     let rivals: Set<hound.pivot.Pivot> = Set.new()
-    for caught in c.events {
-        if !caught.by.contains(index) { continue }
-        for t in hound.pivot.tokens(caught.event.text) {
+    for s in a.sights {
+        let on = false
+        for m in books[s.ledger].events[s.event].by { if a.slots[s.ledger][m.pivot] == .Some(index) { on = true } }
+        if !on { continue }
+        for t in hound.pivot.tokens(books[s.ledger].events[s.event].event.text) {
             let parent = if l.parent_pivot is .Some(p) { p.eq(t.pivot) } else { false }
             if !parent && t.family.eq(l.rival_family) { let _ = rivals.insert(t.pivot.clone()) }
         }
@@ -186,14 +337,14 @@ priv fn gather(mut st: State, q: hound.trail.Query, text: [u8], source: hound.pi
             if why is .Mention {
                 let known = if t.pivot is .Keyed { value, .. } { st.seen.contains(.Value { text: value.clone() }) } else { false }
                 if !known { st.mentions.push(t.pivot.clone()) }
-            } else if !st.trail.ignored.contains(t.key) {
-                st.trail.ignored.push(t.key.clone())
+            } else if !st.ignored.contains(t.key) {
+                st.ignored.push(t.key.clone())
             }
             continue
         }
         st.seen.insert(t.pivot.clone())
         if next.len() >= MAX_FRONTIER {
-            st.trail.steps.push(Step { label: t.pivot.show(), parent: .Some(step), fate: .FrontierFull })
+            st.steps.push(Step { label: t.pivot.show(), parent: .Some(step), fate: .FrontierFull })
             continue
         }
         let spanning = false
@@ -202,4 +353,4 @@ priv fn gather(mut st: State, q: hound.trail.Query, text: [u8], source: hound.pi
     }
 }
 
-priv fn trusted(q: hound.trail.Query, l: Lead) -> bool { l.parent.is_none() || q.through.contains(l.pivot) }
+priv fn trusted(q: hound.trail.Query, p: hound.pivot.Pivot) -> bool { p.eq(q.scent) || q.through.contains(p) }

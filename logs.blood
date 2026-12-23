@@ -36,9 +36,17 @@ pub struct Wanted { pub pivot: hound.pivot.Pivot, pub keep: u64 }
 
 pub struct Caught {
     pub event: hound.logs.Event
-    /// Indices into the `wanted` of the sweep.
-    pub by: Vec<u64>
+    /// The wanted pivots it carries, in the order they appear.
+    pub by: Vec<hound.logs.Mark>
 }
+
+/// `pivot` is an index into the `wanted` of the sweep, `at` where in the event it first is.
+@derive(Copy)
+pub struct Mark { pub pivot: u64, pub at: u64 }
+
+/// Which files a sweep is about.
+@derive(Copy, Eq)
+pub enum Group { All, Plain, Packed }
 
 pub struct Catch {
     /// In (file, line) order.
@@ -172,6 +180,14 @@ priv struct Piece {
 /// Where the part after the one starting at `from` starts. The last part takes a short rest with it.
 priv fn next_part(from: u64, len: u64, size: u64) -> u64 { if len - from > size + size / 2 { from + size } else { len } }
 
+pub fn LogFile.is_in(f: hound.logs.LogFile, group: hound.logs.Group) -> bool {
+    match group {
+        .All => true,
+        .Plain => !f.name.ends_with(".gz"),
+        .Packed => f.name.ends_with(".gz"),
+    }
+}
+
 /// Each item is what a worker takes at a time.
 priv struct Jobs {
     /// Limited by the processor: each `.gz`, largest first to keep workers busy to the end, then what is
@@ -182,15 +198,15 @@ priv struct Jobs {
 }
 
 /// Without `split`, a plain file goes whole to one worker: finding where to cut it takes seeks.
-priv fn jobs(files: [hound.logs.LogFile], shelf: hound.logs.Shelf, size: u64, split: bool) -> Jobs {
-    let packed = [i for i in 0..files.len() if files[i].name.ends_with(".gz") && !shelf.has(i)]
+priv fn jobs(files: [hound.logs.LogFile], shelf: hound.logs.Shelf, size: u64, split: bool, group: hound.logs.Group) -> Jobs {
+    let packed = [i for i in 0..files.len() if !(group is .Plain) && files[i].is_in(.Packed) && !shelf.has(i)]
     packed.sort_by { a, b => files[b].len.cmp(files[a].len) }
     let out: Vec<Vec<Task>> = [[.Read { part: Part { file: i, from: 0, to: files[i].len } }] for i in packed]
     let plain: Vec<Vec<Task>> = []
     let small: Vec<Task> = []
     let sum: u64 = 0
     for i in 0..files.len() {
-        if files[i].name.ends_with(".gz") || shelf.has(i) { continue }
+        if group is .Packed || !files[i].is_in(.Plain) { continue }
         let from: u64 = 0
         loop {
             let to = if split { next_part(from, files[i].len, size) } else { files[i].len }
@@ -208,7 +224,7 @@ priv fn jobs(files: [hound.logs.LogFile], shelf: hound.logs.Shelf, size: u64, sp
     if small.len() > 0 { plain.push(move small) }
     small = []
     sum = 0
-    for i in 0..shelf.texts.len() {
+    for i in 0..(if group is .Plain { 0 } else { shelf.texts.len() }) {
         small.push(.Search { held: i })
         sum += shelf.texts[i].text.len()
         // Searching memory is several times faster than reading.
@@ -232,7 +248,7 @@ priv fn is_on_slow_disk(files: [hound.logs.LogFile], size: u64) -> bool needs { 
     let largest: Option<u64> = .None
     let sum: u64 = 0
     for i in 0..files.len() {
-        if files[i].name.ends_with(".gz") { continue }
+        if !files[i].is_in(.Plain) { continue }
         sum += files[i].len
         let more = if largest is .Some(l) { files[i].len > files[l].len } else { true }
         if more { largest = .Some(i) }
@@ -252,12 +268,12 @@ priv fn is_on_slow_disk(files: [hound.logs.LogFile], size: u64) -> bool needs { 
 /// One pass over every file. Events outside `window` are neither returned nor counted. Files that `shelf`
 /// has are not opened. Memory: `keep`, plus per worker one chunk (more only for a longer line) and the
 /// events of at most `keep` lines per wanted pivot and part.
-pub fn sweep(files: [hound.logs.LogFile], wanted: [hound.logs.Wanted], zone: hound.stamp.Zone, window: hound.stamp.Window = hound.stamp.Window.all(), chunk: u64 = CHUNK, size: u64 = PART, shelf: hound.logs.Shelf = hound.logs.Shelf.new(), keep: u64 = 0) -> hound.logs.Catch needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+pub fn sweep(files: [hound.logs.LogFile], wanted: [hound.logs.Wanted], zone: hound.stamp.Zone, window: hound.stamp.Window = hound.stamp.Window.all(), chunk: u64 = CHUNK, size: u64 = PART, shelf: hound.logs.Shelf = hound.logs.Shelf.new(), keep: u64 = 0, group: hound.logs.Group = .All) -> hound.logs.Catch needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
     let all = hound.pivot.Hunt.new([w.pivot.clone() for w in wanted])
     // Shared, so that a pivot flooding in one part is dropped in all of them.
     let totals = std.sync.Mutex.new([0 for _ in wanted])
-    let crawls = is_on_slow_disk(files, size)
-    let queue = jobs(files, shelf, size, !crawls)
+    let crawls = !(group is .Packed) && is_on_slow_disk(files, size)
+    let queue = jobs(files, shelf, size, !crawls, group)
     let next = std.sync.Atomic.new<u64>(0)
     let ahead = std.sync.Atomic.new<u64>(0)
     let kept = std.sync.Atomic.new<u64>(0)
@@ -307,7 +323,7 @@ pub fn sweep(files: [hound.logs.LogFile], wanted: [hound.logs.Wanted], zone: hou
     for d in move done { for p in move d { pieces.push(p) } }
     pieces.sort_by { a, b => a.at.cmp(b.at) }
 
-    let c = Catch { events: [], lines: std.sync.Mutex.into_inner(move totals), faults: [], shelf: Shelf { texts: [], whole: [keep > 0 for _ in files] } }
+    let c = Catch { events: [], lines: std.sync.Mutex.into_inner(move totals), faults: [], shelf: Shelf { texts: [], whole: [keep > 0 && f.is_in(group) for f in files] } }
     for p in pieces { if !p.whole { c.shelf.whole[p.at.file] = false } }
     let file = std.u64.MAX
     let above: u64 = 0
@@ -325,7 +341,7 @@ pub fn sweep(files: [hound.logs.LogFile], wanted: [hound.logs.Wanted], zone: hou
         for e in move p.events {
             // A part knows only its own count, so it may have kept events of a pivot that flooded.
             let hold = false
-            for w in e.by { if c.lines[w] <= wanted[w].keep { hold = true } }
+            for m in e.by { if c.lines[m.pivot] <= wanted[m.pivot].keep { hold = true } }
             if !hold { continue }
             e.event.line += above
             c.events.push(e)
@@ -547,7 +563,7 @@ priv fn collect(d: [u8], file: u64, line: u64, open: Option<hound.stamp.Stamp>, 
             pos = end
             continue
         }
-        let by: Vec<u64> = []
+        let by: Vec<Mark> = []
         let on_line: Vec<u64> = []
         let until = line_end(d, here)
         let hit = first
@@ -561,7 +577,9 @@ priv fn collect(d: [u8], file: u64, line: u64, open: Option<hound.stamp.Stamp>, 
                     on_line.push(p)
                     lines[p] += 1
                 }
-                if !by.contains(p) { by.push(p) }
+                let known = false
+                for m in by { if m.pivot == p { known = true } }
+                if !known { by.push(Mark { pivot: p, at: hit.at - start }) }
             }
             let .Some(more) = hunt.next(d[0..end], mut pos) else { break }
             hit = more
@@ -572,7 +590,7 @@ priv fn collect(d: [u8], file: u64, line: u64, open: Option<hound.stamp.Stamp>, 
         floor = end
         pos = end
         let hold = false
-        for p in by { if lines[p] <= wanted[p].keep { hold = true } }
+        for m in by { if lines[m.pivot] <= wanted[m.pivot].keep { hold = true } }
         if !hold { continue }
         let stop = end
         while stop > start && (d[stop - 1] == '\n' || d[stop - 1] == '\r') { stop -= 1 }

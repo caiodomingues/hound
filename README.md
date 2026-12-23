@@ -81,14 +81,14 @@ one record per line is one event again. `--json` keeps the original text.
 
 | Task | hound | ripgrep 13.0.0 | GNU grep 3.7 |
 | --- | --- | --- | --- |
-| Find one id, plain files | 0.04 s (`--hops 0`) | 0.04 s | 0.22 s |
-| Whole trail, plain files | 0.10 s | 0.11 s | 0.76 s |
-| Whole trail, plain and `.gz` | **0.67 s** | 1.96 s (`-z`) | |
-| Same, `--since 2026-12-23` | 0.08 s | | |
+| Find one id, plain files | 0.03 s (`--hops 0`) | 0.04 s | 0.19 s |
+| Whole trail, plain files | 0.09 s | 0.09 s | 0.70 s |
+| Whole trail, plain and `.gz` | **0.38 s** | 1.85 s (`-z`) | |
+| Same, `--since 2026-12-23` | 0.09 s | | |
 
 For the whole trail, `rg` and `grep` were given all four ids and searched once. hound was given the first
 one, found the others in one pass per hop, and sorted the lines by time. `--since` left the `.gz` files
-closed.
+closed. On plain files hound and `rg` are about even: which one leads changes between sessions.
 
 `rg` is still faster at a whole trail in plain files when:
 
@@ -123,7 +123,8 @@ stops at the job and names what is `past --hops`. Add `--hops 7` to follow the p
 ## Limits
 
 - Binary files, including `.zst`, `.xz` and archives such as `.tar.gz`, are skipped with a note.
-- Up to 256 MB of unpacked `.gz` text is kept in memory between hops. What does not fit is unpacked again.
+- An id found only in `.gz` files makes hound go over them more than once. It then keeps up to 256 MB of
+  unpacked text in memory, and unpacks again what does not fit.
 - `BLOOD_THREADS` caps the workers.
 - A copy that lost its modification date can give syslog lines the wrong year, or hide a file from `--since`.
 - A scent that is itself a hub keeps all its lines in memory to sort them: 3.2 million matching lines

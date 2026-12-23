@@ -81,6 +81,27 @@ test "every JSON line is valid, whatever the log holds" {
     }
 }
 
+test "every control character but the tab is shown as a question mark" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Stdio.Capture } {
+        let line = std.bytes.Bytes.new()
+        line.push_str("2026-12-23 12:00:00 req_8f2a ")
+        let want = "req_8f2a "
+        // Gaps of many lengths, with bytes that share four bits with a control character.
+        for c in 1..128u64 {
+            if c == 10 || c == 13 || c == 27 { continue }
+            line.push_byte(c.to_u8())
+            want.push(if (c < 32 && c != 9) || c == 127 { "?" } else { std.text.from_utf8_lossy([c.to_u8()]) })
+            for _ in 0..c % 40 {
+                line.push_str("oé)")
+                want.push("oé)")
+            }
+        }
+        put("/logs/a.log", std.text.from_utf8_lossy(line))?
+        let _ = run(["track", "req_8f2a", "/logs"])
+        assert std.sys.Stdio.Capture.stdout_text()?.contains(want)
+    }
+}
+
 test "terminal escapes in a log do not reach the terminal" {
     provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Stdio.Capture } {
         std.sys.Fs.make_dir_all("/logs")?
@@ -280,6 +301,37 @@ test "many workers report what one does" (seed: u64) {
         let _ = run(["track", "req_0001", "/logs", "--json"])
         for s in shown { assert s == std.sys.Stdio.Capture.stdout_text()? }
     }
+}
+
+/// Packed files are searched for what the plain ones gave before the trail gets there. Neither that nor
+/// which files are packed may show.
+test "a trail is the same whichever files are packed" (seed: u64) {
+    let random = std.tape.fresh(seed)
+    let texts: Vec<str> = []
+    for _ in 0..5 {
+        let text = ""
+        for i in 0..random.pick(60) {
+            let user = if random.pick(3) == 0 { " user=${100 + random.pick(2)}" } else { "" }
+            let pair = ["req=req_000${random.pick(8)} job=${500 + random.pick(9)}", "job=${500 + random.pick(9)} ord_000${random.pick(9)}", "ord_000${random.pick(9)} pay_000${random.pick(9)}"][random.pick(3)]
+            text.push("2026-12-23 12:00:0${random.pick(10)} $pair$user n=$i\n")
+        }
+        texts.push(text)
+    }
+    let seen: Vec<str> = []
+    // One bit a file: none packed, some, all.
+    for packed in [0u64, 1 + random.pick(30), 31] {
+        provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("/logs")?
+            for i in 0..texts.len() {
+                if packed >> i & 1 == 1 { std.sys.Fs.write("/logs/$i.gz", gzip(texts[i]))? } else { put("/logs/$i", texts[i])? }
+            }
+            let t = hound.trail.track(query("req_0001", 3)?)
+            let steps = std.text.join(["${s.label}/${if s.parent is .Some(p) { p } else { 99 }}/${s.fate is .Followed { .. }}" for s in t.steps], " ")
+            let found = std.text.join(["${f.event.file}:${f.event.line}:${f.via}" for f in t.found], " ")
+            seen.push("$steps | $found | ${std.text.join(t.ignored, " ")} | ${std.text.join(t.mentioned, " ")}")
+        }
+    }
+    assert seen[0] == seen[1] && seen[0] == seen[2]
 }
 
 test "a window leaves out lines, counts and whole files" {
