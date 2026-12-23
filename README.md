@@ -119,6 +119,7 @@ sh scripts/blood.sh test
 sh scripts/blood.sh check
 sh scripts/blood.sh build     # dist/hound and dist/hound.exe
 sh scripts/blood.sh verify    # all of the above plus lint, in parallel
+python scripts/release.py     # packs the binaries of the last build into dist/release
 ```
 
 The script reads `~/.local/blood-env` if it exists; set `PATH`, `BLOOD_CC` and `LIB` there.
