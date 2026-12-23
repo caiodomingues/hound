@@ -46,7 +46,7 @@ Everything not followed is printed with its reason. Unstamped lines belong to th
 
 ## What it reads
 
-Plain text, UTF-16 (what `>` writes in Windows PowerShell 5.1) and gzip, so rotated `.gz` logs are
+Plain text, UTF-16 with a byte order mark (what `>` writes in Windows PowerShell 5.1) and gzip, so rotated `.gz` logs are
 searched with the live one. Times: ISO 8601, access logs, JSON `time`/`ts` fields, and syslog
 (`Dec 23 12:04:01`), whose missing year is taken from the file's modification date.
 

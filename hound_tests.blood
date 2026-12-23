@@ -250,13 +250,14 @@ test "UTF-16 reads as text in either byte order, whatever the chunk" {
     }
 }
 
-/// Files are swept at once, and which worker counts first is luck.
+/// Files are swept at once, and which worker counts first is luck. `shard` is on every line, so it
+/// passes the line limit while the workers run.
 test "many workers report what one does" (seed: u64) {
     let random = std.tape.fresh(seed)
     let texts: Vec<str> = []
     for _ in 0..8 {
         let text = "2026-12-23 12:00:00 start\n"
-        for i in 0..random.pick(120) { text.push("2026-12-23 12:00:0${random.pick(10)} req=req_000${random.pick(6)} job=${100 + random.pick(4)} n=$i\n") }
+        for i in 0..random.pick(120) { text.push("2026-12-23 12:00:0${random.pick(10)} req=req_000${random.pick(6)} job=${100 + random.pick(4)} shard=s1 n=$i\n") }
         texts.push(text)
     }
     let shown: Vec<str> = []

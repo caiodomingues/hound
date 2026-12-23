@@ -34,7 +34,7 @@ Keys such as `trace` skip it, because joining many requests is their purpose.
 A pivot past the line limit is refused whatever its exact count, so the sweep drops it from the search
 at once. Without that, one `status=200` makes every line a candidate for the rest of the pass.
 
-**One plain file at a time, gzip in parallel.** Scanning plain text outruns any disk, and on an idle hard
+**One plain file at a time, gzip in parallel.** Scanning plain text outruns any disk, and on a hard
 disk four concurrent readers got 70 MB/s where one got 125. Warm, four readers save 0.2 s on 670 MB.
 Unpacking is slower than a disk, so there the workers pay off: 63 MB of `.gz` went from 1.4 s to 0.5 s.
 
