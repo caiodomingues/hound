@@ -124,3 +124,7 @@ sh scripts/blood.sh verify    # all of the above plus lint, in parallel
 The script reads `~/.local/blood-env` if it exists; set `PATH`, `BLOOD_CC` and `LIB` there.
 
 Design and rejected alternatives: [docs/design.md](docs/design.md).
+
+## License
+
+[MIT](LICENSE). The binaries also contain parts of Blood: [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
