@@ -39,11 +39,18 @@ pub struct Token {
 
 pub struct BadScent { pub why: str }
 
-priv const ATTRIBUTE_KEYS: [str; 48] = [
+priv const ATTRIBUTE_KEYS: [str; 51] = [
     "id", "status", "code", "level", "port", "line", "pid", "tid", "bytes", "size", "count", "total",
     "duration", "elapsed", "took", "latency", "attempt", "attempts", "retry", "retries", "version", "step", "page", "index",
     "limit", "offset", "len", "length", "timeout", "host", "hostname", "server", "node", "pod", "container", "env",
     "region", "zone", "cluster", "service", "app", "method", "path", "url", "thread", "worker", "ip", "addr",
+    "status_code", "exit_code", "response_code",
+]
+
+/// Last word of a key that measures or places: `duration_ms`, `client_ip`, `created_at`.
+priv const ATTRIBUTE_ENDINGS: [str; 26] = [
+    "ms", "us", "ns", "s", "sec", "secs", "seconds", "bytes", "kb", "mb", "count", "total", "size", "length", "duration", "latency",
+    "at", "status", "attempts", "retries", "port", "ip", "addr", "host", "version", "level",
 ]
 
 /// `hound.stamp` reads these; as identifiers they would only link lines of the same instant.
@@ -55,6 +62,12 @@ priv const MAX_VALUE: u64 = 128
 priv fn has(set: [str], s: str) -> bool {
     for x in set { if x.eq(s) { return true } }
     false
+}
+
+priv fn is_attribute(key: str) -> bool {
+    if has(ATTRIBUTE_KEYS, key) { return true }
+    let .Some(cut) = std.bytes.rfind_byte(key, '_') else { return false }
+    has(ATTRIBUTE_ENDINGS, key[cut + 1..])
 }
 
 priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
@@ -278,7 +291,7 @@ priv fn token(line: [u8], lo: u64, hi: u64) -> Option<Token> {
         strong = n.strong
     }
     if strong && has(CLOCK_KEYS, key) { return .None }
-    let attribute = strong && has(ATTRIBUTE_KEYS, key)
+    let attribute = strong && is_attribute(key)
     if family is .Some(f) {
         // `id=<uuid>` names nothing, yet the value stands on its own.
         // An address is a place: every request of one client or proxy shares it.
@@ -290,7 +303,7 @@ priv fn token(line: [u8], lo: u64, hi: u64) -> Option<Token> {
     let next: u8 = if hi < line.len() { line[hi] } else { 0 }
     let weak = weakness(v, next)
     if !strong {
-        if weak.is_some() || v.len() < 3 || !is_digit(v[0]) || has(ATTRIBUTE_KEYS, key) { return .None }
+        if weak.is_some() || v.len() < 3 || !is_digit(v[0]) || is_attribute(key) { return .None }
         weak = .Some(.Mention)
     } else if attribute {
         weak = .Some(.Attribute)
@@ -315,6 +328,8 @@ priv fn needle(p: hound.pivot.Pivot) -> str {
 /// A set of pivots compiled for searching.
 pub struct Hunt {
     priv pivots: Vec<hound.pivot.Pivot>
+    /// Parallel to `pivots`: the index each was given to `Hunt.new` with.
+    priv ids: Vec<u64>
     /// Parallel to `pivots`.
     priv needles: Vec<str>
     /// `.None` for a single distinct needle, which Aho-Corasick refuses.
@@ -327,8 +342,26 @@ pub struct Hit {
     pub pivots: Vec<u64>
 }
 
-/// `pivots` must not be empty.
 pub fn Hunt.new(move pivots: Vec<hound.pivot.Pivot>) -> hound.pivot.Hunt {
+    let ids = [i for i in 0..pivots.len()]
+    build(move pivots, move ids)
+}
+
+pub fn Hunt.is_empty(h: hound.pivot.Hunt) -> bool { h.pivots.is_empty() }
+
+/// The same search without the pivots of `gone`; the others keep their indices.
+pub fn Hunt.without(h: hound.pivot.Hunt, gone: Vec<u64>) -> hound.pivot.Hunt {
+    let pivots: Vec<hound.pivot.Pivot> = []
+    let ids: Vec<u64> = []
+    for i in 0..h.pivots.len() {
+        if gone.contains(h.ids[i]) { continue }
+        pivots.push(h.pivots[i].clone())
+        ids.push(h.ids[i])
+    }
+    build(move pivots, move ids)
+}
+
+priv fn build(move pivots: Vec<hound.pivot.Pivot>, move ids: Vec<u64>) -> hound.pivot.Hunt {
     let needles: Vec<str> = []
     let distinct: Vec<str> = []
     for p in pivots {
@@ -337,7 +370,7 @@ pub fn Hunt.new(move pivots: Vec<hound.pivot.Pivot>) -> hound.pivot.Hunt {
         needles.push(n)
     }
     let many = regex.aho_build(distinct)
-    Hunt { pivots, needles, many }
+    Hunt { pivots, ids, needles, many }
 }
 
 /// The next place in `data` carrying a pivot; `at` moves past its first byte, or to the end.
@@ -346,6 +379,7 @@ pub fn Hunt.new(move pivots: Vec<hound.pivot.Pivot>) -> hound.pivot.Hunt {
 /// `req-8f2a-3` behind `req-8f2a`.
 pub fn Hunt.next(h: hound.pivot.Hunt, data: [u8], mut at: u64) -> Option<hound.pivot.Hit> {
     let n = data.len()
+    if h.is_empty() { at = n }
     while at < n {
         let lo = match h.many {
             .Some(a) => match a.find_bytes_at(data, at) { .Some(s) => s.lo, .None => n },
@@ -356,7 +390,7 @@ pub fn Hunt.next(h: hound.pivot.Hunt, data: [u8], mut at: u64) -> Option<hound.p
         let found: Vec<u64> = []
         for i in 0..h.needles.len() {
             let hi = lo + h.needles[i].len()
-            if hi <= n && data[lo..hi].eq(h.needles[i]) && is_whole(data, lo, hi) && named_right(h.pivots[i], data, lo) { found.push(i) }
+            if hi <= n && data[lo..hi].eq(h.needles[i]) && is_whole(data, lo, hi) && named_right(h.pivots[i], data, lo) { found.push(h.ids[i]) }
         }
         if !found.is_empty() { return .Some(Hit { at: lo, pivots: found }) }
     }

@@ -141,7 +141,7 @@ priv fn push_footer(mut out: std.bytes.Bytes, t: hound.trail.Trail, zone: hound.
                 chains.push(chain(t, i))
                 refused.push("anything found only beside ${s.label} (it is on $lines lines, limit ${hound.trail.MAX_LINES})")
             },
-            .Flood { lines } => refused.push("${s.label} (on $lines lines, limit ${hound.trail.MAX_LINES})"),
+            .Flood => refused.push("${s.label} (on more than ${hound.trail.MAX_LINES} lines)"),
             .Shared { lines, rivals, family } => refused.push("${s.label} (shared with $rivals other $family; $lines lines)"),
             .HopLimit => beyond.push(s.label.clone()),
             .FrontierFull => full.push(s.label.clone()),
@@ -198,7 +198,7 @@ priv fn push_footer_json(mut out: std.bytes.Bytes, t: hound.trail.Trail) {
         match s.fate {
             .Followed { lines } => out.push_str(",\"fate\":\"followed\",\"lines\":$lines"),
             .Wide { lines } => out.push_str(",\"fate\":\"wide\",\"lines\":$lines"),
-            .Flood { lines } => out.push_str(",\"fate\":\"flood\",\"lines\":$lines"),
+            .Flood => out.push_str(",\"fate\":\"flood\",\"more_than\":${hound.trail.MAX_LINES}"),
             .Shared { lines, rivals, family } => {
                 out.push_str(",\"fate\":\"shared\",\"lines\":$lines,\"rivals\":$rivals")
                 push_text(mut out, "family", family)

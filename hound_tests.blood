@@ -108,14 +108,33 @@ test "through overrules the hub rule" {
     }
 }
 
-test "a flooding pivot is counted exactly and adds nothing" {
+test "a flooding pivot is refused and adds nothing" {
     provide { std.sys.MemFs } {
         let text = "2026-12-23 12:00:00 req_8f2a shard=s1\n"
         for i in 0..500 { text.push("2026-12-23 12:00:01 tick=x$i shard=s1\n") }
         put("/logs/a.log", text)?
         let t = hound.trail.track(query("req_8f2a")?)
         assert t.found.len() == 1
-        assert fate(t, "shard=s1") == .Some(.Flood { lines: 501 })
+        assert fate(t, "shard=s1") == .Some(.Flood)
+    }
+}
+
+test "a pivot that floods in one file does not hide another pivot in the next" {
+    provide { std.sys.MemFs } {
+        let text = "2026-12-23 12:00:00 req_8f2a shard=s1 job=77\n"
+        for i in 0..500 { text.push("2026-12-23 12:00:01 tick=x$i shard=s1\n") }
+        put("/logs/a.log", text)?
+        put("/logs/b.log", "2026-12-23 12:00:02 job=77 shard=s1\n")?
+        assert at(hound.trail.track(query("req_8f2a")?)) == "a.log:1 b.log:1"
+    }
+}
+
+test "a request in a container log leaves its measures alone" {
+    provide { std.sys.MemFs } {
+        put("/logs/a.log", "{\"log\":\"{\\\"requestId\\\":\\\"req_8f2a\\\",\\\"statusCode\\\":200,\\\"durationMs\\\":32,\\\"orderId\\\":\\\"991\\\"}\\n\",\"stream\":\"stdout\",\"time\":\"2026-12-23T12:00:00.5Z\"}\n")?
+        let t = hound.trail.track(query("req_8f2a", 0)?)
+        assert [s.label.clone() for s in t.steps] == ["req_8f2a", "order=991"]
+        assert t.ignored.contains("status_code") && t.ignored.contains("duration_ms")
     }
 }
 

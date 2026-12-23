@@ -16,6 +16,23 @@ case "${1:-}" in
     blood build hound.main -o "$src/dist/hound"
     blood build hound.main --target windows-x64 -o "$src/dist/hound.exe"
     ;;
+  # Everything a commit needs. The type check comes first so its errors are not printed four times.
+  verify)
+    blood check
+    mkdir -p "$src/dist"
+    blood test > .verify-test 2>&1 & test=$!
+    blood lint > .verify-lint 2>&1 & lint=$!
+    # Two builds of one source cancel each other, so they run in turn.
+    { blood build hound.main -o "$src/dist/hound" && blood build hound.main --target windows-x64 -o "$src/dist/hound.exe"; } > .verify-build 2>&1 & build=$!
+    failed=0
+    wait $test || failed=1
+    wait $lint || failed=1
+    wait $build || failed=1
+    # The advice on the packages is not ours to act on.
+    grep -vE '^(\.blood/pkgs/|regex\.|walk\.)' .verify-lint || true
+    tail -n 40 .verify-test .verify-build
+    exit $failed
+    ;;
   lock) blood pkg lock && cp package.lock "$src"/ ;;
   *) exec blood "$@" ;;
 esac

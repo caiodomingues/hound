@@ -27,7 +27,8 @@ pub enum Fate {
     /// The scent, or a `through` pivot, over the line limit: its events are shown, but nothing
     /// found only on them is followed.
     Wide { lines: u64 }
-    Flood { lines: u64 }
+    /// Over the line limit, where the count stops.
+    Flood
     /// `rivals` counts other members of `family` seen beside the pivot.
     Shared { lines: u64, rivals: u64, family: str }
     HopLimit
@@ -155,7 +156,7 @@ priv fn settle(mut st: State, q: hound.trail.Query, frontier: [Lead], move c: ho
 priv fn judge(q: hound.trail.Query, l: Lead, index: u64, c: hound.logs.Catch) -> hound.trail.Fate {
     let lines = c.lines[index]
     if trusted(q, l) { return if lines > MAX_LINES { .Wide { lines } } else { .Followed { lines } } }
-    if lines > MAX_LINES { return .Flood { lines } }
+    if lines > MAX_LINES { return .Flood }
     if l.rival_family.is_empty() { return .Followed { lines } }
     let rivals: Set<hound.pivot.Pivot> = Set.new()
     for caught in c.events {

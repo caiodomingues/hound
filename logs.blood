@@ -7,6 +7,8 @@ pub struct LogFile {
     pub name: str
     /// Every pass stops here, so a file growing during the run gives each pass the same bytes.
     priv len: u64
+    /// When it was last written, in nanoseconds.
+    priv written: i64
 }
 
 /// `failed` tells an input that could not be read from one left out on purpose.
@@ -29,7 +31,7 @@ pub struct Event {
     pub cut: u64
 }
 
-/// Once more than `keep` lines carry the pivot it stops holding events; lines are still counted.
+/// Once more than `keep` lines carry the pivot, the sweep stops looking for it.
 pub struct Wanted { pub pivot: hound.pivot.Pivot, pub keep: u64 }
 
 pub struct Caught {
@@ -41,7 +43,8 @@ pub struct Caught {
 pub struct Catch {
     /// In (file, line) order.
     pub events: Vec<hound.logs.Caught>
-    /// Exact number of lines carrying each wanted pivot, over all files.
+    /// Lines carrying each wanted pivot, over all files. Exact up to `keep`; past it, only `> keep`
+    /// is meaningful.
     pub lines: Vec<u64>
     pub faults: Vec<hound.logs.Fault>
 }
@@ -84,7 +87,7 @@ pub fn find(paths: Vec<str>) -> hound.logs.Logs needs { std.sys.Fs } {
         try {
             let st = std.sys.Fs.stat(e.path)?
             let name = if e.rel.is_empty() { e.name.clone() } else { e.rel.clone() }
-            logs.files.push(LogFile { path: e.path.clone(), name, len: st.len })
+            logs.files.push(LogFile { path: e.path.clone(), name, len: st.len, written: st.modified.ns })
         } catch {
             std.sys.IoError { kind, .. } => logs.faults.push(Fault { path: e.path.clone(), why: why_failed(kind), failed: true }),
         }
@@ -105,8 +108,9 @@ pub fn sweep(files: [hound.logs.LogFile], wanted: [hound.logs.Wanted], zone: hou
     let hunt = hound.pivot.Hunt.new([w.pivot.clone() for w in wanted])
     let c = Catch { events: [], lines: [0 for _ in wanted], faults: [] }
     for i in 0..files.len() {
+        if hunt.is_empty() { break }
         try {
-            sweep_file(files[i], i, hunt, wanted, zone, chunk, mut c)?
+            sweep_file(files[i], i, mut hunt, wanted, hound.stamp.Context { zone, until: files[i].written }, chunk, mut c)?
         } catch {
             std.sys.IoError { kind, .. } => c.faults.push(Fault { path: files[i].path.clone(), why: why_failed(kind), failed: true }),
         }
@@ -114,14 +118,14 @@ pub fn sweep(files: [hound.logs.LogFile], wanted: [hound.logs.Wanted], zone: hou
     c
 }
 
-priv fn sweep_file(f: hound.logs.LogFile, index: u64, hunt: hound.pivot.Hunt, wanted: [hound.logs.Wanted], zone: hound.stamp.Zone, chunk: u64, mut c: hound.logs.Catch) needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn sweep_file(f: hound.logs.LogFile, index: u64, mut hunt: hound.pivot.Hunt, wanted: [hound.logs.Wanted], assumed: hound.stamp.Context, chunk: u64, mut c: hound.logs.Catch) needs { std.sys.Fs } fails { std.sys.IoError } {
     let fd = std.sys.Fs.open(f.path, .Read)?
     defer std.sys.Fs.close_quiet(move fd)
     let buf = std.bytes.Bytes.new()
     let at: u64 = 0
     let line: u64 = 1
     let open: Option<hound.stamp.Stamp> = .None
-    while at < f.len {
+    while at < f.len && !hunt.is_empty() {
         let got = std.sys.Fs.read_at(fd, at, std.num.min(chunk, f.len - at), mut buf)?
         if got == 0 {
             c.faults.push(Fault { path: f.path.clone(), why: "shrank while being read", failed: true })
@@ -135,14 +139,16 @@ priv fn sweep_file(f: hound.logs.LogFile, index: u64, hunt: hound.pivot.Hunt, wa
             }
         }
         at += got
-        let done = if at >= f.len { buf.len() } else { complete(buf, zone) }
+        let done = if at >= f.len { buf.len() } else { complete(buf, assumed) }
         if done == 0 {
             if buf.len() < MAX_BUFFER { continue }
             done = buf.len()
         }
         let whole = buf.view_range(0, done)
-        collect(whole, index, line, open, hunt, wanted, zone, mut c)
-        let first = hound.stamp.read(whole[0..line_end(whole, 0)], zone)
+        collect(whole, index, line, open, hunt, wanted, assumed, mut c)
+        let over = [p for p in 0..wanted.len() if c.lines[p] > wanted[p].keep]
+        if !over.is_empty() { hunt = hunt.without(over) }
+        let first = hound.stamp.read(whole[0..line_end(whole, 0)], assumed)
         if first.is_some() { open = first }
         line += std.bytes.count_byte(whole, '\n')
         buf.consume(done)
@@ -152,11 +158,11 @@ priv fn sweep_file(f: hound.logs.LogFile, index: u64, hunt: hound.pivot.Hunt, wa
 /// How much of `d` holds only whole events: up to the last stamped line, whose event may go on in
 /// the next chunk. An event that fills all of `d` is released at a line break instead, and the
 /// caller remembers its stamp for the lines still to come.
-priv fn complete(d: [u8], zone: hound.stamp.Zone) -> u64 {
+priv fn complete(d: [u8], assumed: hound.stamp.Context) -> u64 {
     let .Some(last) = std.bytes.rfind_byte(d, '\n') else { return 0 }
     let at = line_start(d, last)
     while at > 0 {
-        if hound.stamp.read(d[at..line_end(d, at)], zone).is_some() { return at }
+        if hound.stamp.read(d[at..line_end(d, at)], assumed).is_some() { return at }
         at = line_start(d, at - 1)
     }
     last + 1
@@ -170,7 +176,7 @@ priv fn line_end(d: [u8], at: u64) -> u64 { std.bytes.find_byte(d, at, d.len(), 
 
 /// Adds to `c` every event of `d` that carries a wanted pivot. `line` numbers the first line of
 /// `d`; `open` is the stamp of an event begun before it.
-priv fn collect(d: [u8], file: u64, line: u64, open: Option<hound.stamp.Stamp>, hunt: hound.pivot.Hunt, wanted: [hound.logs.Wanted], zone: hound.stamp.Zone, mut c: hound.logs.Catch) {
+priv fn collect(d: [u8], file: u64, line: u64, open: Option<hound.stamp.Stamp>, hunt: hound.pivot.Hunt, wanted: [hound.logs.Wanted], assumed: hound.stamp.Context, mut c: hound.logs.Catch) {
     let pos: u64 = 0
     let floor: u64 = 0
     let counted: u64 = 0
@@ -178,17 +184,17 @@ priv fn collect(d: [u8], file: u64, line: u64, open: Option<hound.stamp.Stamp>, 
     while hunt.next(d, mut pos) is .Some(first) {
         let here = line_start(d, first.at)
         let start = here
-        let when = hound.stamp.read(d[start..line_end(d, start)], zone)
+        let when = hound.stamp.read(d[start..line_end(d, start)], assumed)
         while when.is_none() && start > floor {
             start = line_start(d, start - 1)
-            when = hound.stamp.read(d[start..line_end(d, start)], zone)
+            when = hound.stamp.read(d[start..line_end(d, start)], assumed)
         }
         if when.is_none() {
             start = here
             when = open
         }
         let end = std.num.min(line_end(d, here) + 1, d.len())
-        while when.is_some() && end < d.len() && hound.stamp.read(d[end..line_end(d, end)], zone).is_none() {
+        while when.is_some() && end < d.len() && hound.stamp.read(d[end..line_end(d, end)], assumed).is_none() {
             end = std.num.min(line_end(d, end) + 1, d.len())
         }
 
@@ -218,13 +224,12 @@ priv fn collect(d: [u8], file: u64, line: u64, open: Option<hound.stamp.Stamp>, 
         pos = end
         let hold = false
         for p in by { if c.lines[p] <= wanted[p].keep { hold = true } }
-        if hold {
-            let stop = end
-            while stop > start && (d[stop - 1] == '\n' || d[stop - 1] == '\r') { stop -= 1 }
-            let kept = std.num.min(stop, start + MAX_EVENT)
-            let text = std.bytes.Bytes.with_capacity(kept - start)
-            text.push_bytes(d[start..kept])
-            c.events.push(Caught { event: Event { file, line: number, when, text, cut: stop - kept }, by })
-        }
+        if !hold { continue }
+        let stop = end
+        while stop > start && (d[stop - 1] == '\n' || d[stop - 1] == '\r') { stop -= 1 }
+        let kept = std.num.min(stop, start + MAX_EVENT)
+        let text = std.bytes.Bytes.with_capacity(kept - start)
+        text.push_bytes(d[start..kept])
+        c.events.push(Caught { event: Event { file, line: number, when, text, cut: stop - kept }, by })
     }
 }

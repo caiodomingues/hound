@@ -39,6 +39,7 @@ test "self-identifying values drop their key" {
 
 test "noise is named, not followed" {
     assert shown("status=200 level=info took=12ms wait=12ms load=0.75 host=web1") == "status=200~attribute level=info~attribute took=12ms~attribute wait=12ms~measure load=0.75~measure host=web1~attribute"
+    assert shown("statusCode=200 durationMs=32 client_port=81") == "status_code=200~attribute duration_ms=32~attribute client_port=81~attribute"
     assert shown("user=alice") == "user=alice~word"
     assert shown("time=2026-12-23T12:04:01Z ts=1766491441") == ""
     assert shown("at Main.java:120") == "main_java=120~mention"

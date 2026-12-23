@@ -1,8 +1,13 @@
 namespace hound.stamp_tests
 
+/// 2026-12-23T12:04:01Z
+const WRITTEN: i64 = 1_798_027_441_000_000_000
+
+fn ctx(z: hound.stamp.Zone, until: i64 = WRITTEN) -> hound.stamp.Context { hound.stamp.Context { zone: z, until } }
+
 fn utc(line: str, zone: str = "+00:00") -> str {
     let z = try { hound.stamp.Zone.parse(zone)? } catch { hound.stamp.BadZone { .. } => { return "bad zone" } }
-    match hound.stamp.read(line, z) {
+    match hound.stamp.read(line, ctx(z)) {
         .Some(s) => "${std.time.format_rfc3339(std.time.Timestamp { ns: s.ns })}${if s.zoned { "" } else { " assumed" }}",
         .None => "none",
     }
@@ -23,6 +28,16 @@ test "every supported format reads as the same instant" {
     assert utc("2026-12-23 09:04:01 x", "-03:00") == "$want assumed"
 }
 
+test "syslog takes the last year its file allows" {
+    assert utc("Dec 23 12:04:01 web sshd[9]: x") == "2026-12-23T12:04:01Z assumed"
+    assert utc("Dec 24 09:00:00 web x") == "2026-12-24T09:00:00Z assumed"
+    assert utc("Dec 26 09:00:00 web x") == "2025-12-26T09:00:00Z assumed"
+    assert utc("Feb  9 01:02:03 web x", "-03:00") == "2026-02-09T04:02:03Z assumed"
+    assert utc("Feb 29 01:02:03 web x") == "2024-02-29T01:02:03Z assumed"
+    assert utc("Dec 32 12:04:01 web x") == "none"
+    assert hound.stamp.read("Dec 23 12:04:01 web x", ctx(hound.stamp.Zone.parse("Z")?, 0)).is_none()
+}
+
 test "fractions keep their value" {
     assert utc("2026-12-23 12:04:01,120 x") == "2026-12-23T12:04:01.12Z assumed"
     assert utc("INFO  2026-12-23T12:04:01.000000001Z x") == "2026-12-23T12:04:01.000000001Z"
@@ -38,16 +53,16 @@ test "continuations and nonsense have no stamp" {
 
 test "clock shows the display zone" {
     let z = hound.stamp.Zone.parse("-03:00")?
-    let .Some(s) = hound.stamp.read("2026-12-23T01:04:01.120Z x y z", z) else { fail std.Malformed { at: 0 } }
+    let .Some(s) = hound.stamp.read("2026-12-23T01:04:01.120Z x y z", ctx(z)) else { fail std.Malformed { at: 0 } }
     assert hound.stamp.clock(s, z) == "22:04:01.120"
     assert hound.stamp.day(s, z) == "2026-12-22"
     assert z.show() == "-03:00"
 }
 
 test "reading arbitrary bytes never traps" (seed: u64, mut random: std.Tape) {
-    let parts = ["2026", "-", "/", "12", "23", ":", "T", " ", "[", "+0000", "Z", ".", "9", "{\"ts\":", "}", "Dec", "\"", "99999999999999999999"]
+    let parts = ["2026", "-", "/", "12", "23", ":", "T", " ", "[", "+0000", "Z", ".", "9", "{\"ts\":", "}", "Dec", "Dec 23 12:04:01", "\"", "99999999999999999999"]
     let line = ""
     for _ in 0..random.pick(30) { line.push(parts[random.pick(parts.len())]) }
     let z = hound.stamp.Zone.parse("Z")?
-    if hound.stamp.read(line, z) is .Some(s) { let _ = hound.stamp.clock(s, z) }
+    if hound.stamp.read(line, ctx(z)) is .Some(s) { let _ = hound.stamp.clock(s, z) }
 }
