@@ -199,6 +199,16 @@ priv fn continues(message: [u8]) -> bool {
     c == ' ' || c == '}' || c == ']' || c == ')' || std.bytes.starts_with(message, "\\t") || std.bytes.starts_with(message, "\\n") || std.bytes.starts_with(message, "Caused by: ")
 }
 
+/// Docker writes the time last, and the message before it may be long. Quotes inside a JSON string are
+/// escaped, so `,"time":"` can only be the field.
+priv fn docker_time(line: [u8], assumed: hound.stamp.Context) -> Option<hound.stamp.Stamp> {
+    let field: [u8] = ",\"time\":\""
+    if !std.bytes.ends_with(line, "\"}") { return .None }
+    let from = if line.len() > 64 { line.len() - 64 } else { 0 }
+    let at = std.bytes.find(line, from, line.len(), field)
+    if at == line.len() { .None } else { iso_at(line, at + field.len(), assumed) }
+}
+
 priv fn in_json(line: [u8], assumed: hound.stamp.Context) -> Option<hound.stamp.Stamp> {
     try {
         let c = std.json.Cursor.new(line)
@@ -223,7 +233,10 @@ priv fn in_json(line: [u8], assumed: hound.stamp.Context) -> Option<hound.stamp.
 pub fn read(line: [u8], assumed: hound.stamp.Context) -> Option<hound.stamp.Stamp> {
     if line.is_empty() || line[0] == ' ' || line[0] == '\t' { return .None }
     if line[0] == '{' {
-        if std.bytes.starts_with(line, DOCKER) && continues(line[DOCKER.len()..]) { return .None }
+        if std.bytes.starts_with(line, DOCKER) {
+            if continues(line[DOCKER.len()..]) { return .None }
+            if docker_time(line, assumed) is .Some(s) { return .Some(s) }
+        }
         return in_json(line, assumed)
     }
     if syslog(line, assumed) is .Some(s) { return .Some(s) }

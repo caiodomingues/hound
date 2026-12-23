@@ -81,18 +81,26 @@ one record per line is one event again. `--json` keeps the original text.
 
 | Task | hound | ripgrep 13.0.0 | GNU grep 3.7 |
 | --- | --- | --- | --- |
-| Find one id, plain files | 0.06 s (`--hops 0`) | **0.03 s** | 0.20 s |
-| Whole trail, plain files | 0.29 s | **0.08 s** | 0.66 s |
-| Whole trail, plain and `.gz` | **1.12 s** | 2.08 s (`-z`) | |
-| Same, `--since 2026-12-23` | 0.27 s | | |
+| Find one id, plain files | 0.04 s (`--hops 0`) | 0.04 s | 0.22 s |
+| Whole trail, plain files | 0.10 s | 0.11 s | 0.76 s |
+| Whole trail, plain and `.gz` | **0.67 s** | 1.96 s (`-z`) | |
+| Same, `--since 2026-12-23` | 0.08 s | | |
 
 For the whole trail, `rg` and `grep` were given all four ids and searched once. hound was given the first
-one, found the others in one pass per hop, and sorted the lines by time. If you already know every id and
-the files are plain, `rg` is faster. `--since` left the `.gz` files closed.
+one, found the others in one pass per hop, and sorted the lines by time. `--since` left the `.gz` files
+closed.
+
+`rg` is still faster at a whole trail in plain files when:
+
+- hound has one thread (`BLOOD_THREADS=1`, `rg -j 1`): 0.22 s against 0.14 s, for three passes against one.
+- the logs are small or the trail is long. On 30 MB the two-hop shapes took hound 8 to 13 ms and `rg` 6 to
+  9 ms; the seven-hop one took 22 ms against 11 ms.
+
+With `.gz` files hound was ahead on all six shapes below.
 
 Best of 10 runs with the files in the page cache, on a Ryzen 7 5700X3D under WSL 2 with 4 CPUs. The
-machine was in use: the `.gz` row varied by about half between sessions, with hound ahead in both. To
-repeat it on Linux:
+machine was in use, and on a quiet one both tools took about half as long on plain files. To repeat it on
+Linux:
 
 ```
 python3 scripts/make_logs.py /tmp/shop --requests 800000     # takes a few minutes
@@ -115,7 +123,8 @@ stops at the job and names what is `past --hops`. Add `--hops 7` to follow the p
 ## Limits
 
 - Binary files, including `.zst`, `.xz` and archives such as `.tar.gz`, are skipped with a note.
-- Each hop unpacks every `.gz` again. They are unpacked in parallel; `BLOOD_THREADS` caps the workers.
+- Up to 256 MB of unpacked `.gz` text is kept in memory between hops. What does not fit is unpacked again.
+- `BLOOD_THREADS` caps the workers.
 - A copy that lost its modification date can give syslog lines the wrong year, or hide a file from `--since`.
 - A scent that is itself a hub keeps all its lines in memory to sort them: 3.2 million matching lines
   (385 MiB) took 1.4 GB and 7 s.

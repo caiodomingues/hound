@@ -47,13 +47,49 @@ pub struct Catch {
     /// is meaningful.
     pub lines: Vec<u64>
     pub faults: Vec<hound.logs.Fault>
+    /// Empty unless the sweep was asked to keep text.
+    pub shelf: hound.logs.Shelf
 }
 
-pub const CHUNK: u64 = 1_048_576
+/// Text unpacked in one pass, so that the next ones need not do it again. Plain files are not kept: the
+/// system has them cached, and copying them from there is cheaper than filling new memory once.
+pub struct Shelf {
+    priv texts: Vec<hound.logs.Held>
+    /// Per file, whether `texts` has all of it.
+    priv whole: Vec<bool>
+}
+
+/// One chunk of whole events.
+priv struct Held {
+    at: hound.logs.Place
+    text: std.bytes.Bytes
+    /// The stamp in force before it, for the lines above its first stamped one.
+    open: Option<hound.stamp.Stamp>
+    lines: u64
+}
+
+/// Order within the logs: the part starting near `from`, then the chunk of that part.
+@derive(Copy)
+priv struct Place { file: u64, from: u64, nth: u64 }
+
+pub fn Shelf.new() -> hound.logs.Shelf { Shelf { texts: [], whole: [] } }
+
+priv fn Shelf.has(s: hound.logs.Shelf, file: u64) -> bool { file < s.whole.len() && s.whole[file] }
+
+/// Small enough to be searched while still in the processor's cache.
+pub const CHUNK: u64 = 262_144
+/// About how much of a large file one worker takes.
+pub const PART: u64 = 4_194_304
+/// How far to look for a place to cut a file. Longer stretches without a time are not split.
+priv const PROBE: u64 = 32_768
+/// Most unpacked text to keep between passes.
+pub const KEEP: u64 = 268_435_456
 priv const MAX_EVENT: u64 = 16_384
 /// A line longer than this is split; it only bounds memory on files that are not logs.
 priv const MAX_BUFFER: u64 = 67_108_864
 priv const SNIFF: u64 = 8192
+/// Fewer bytes than this do not tell the speed of a disk.
+priv const SAMPLE: u64 = 65_536
 
 priv fn why_failed(kind: std.sys.IoKind) -> str {
     match kind {
@@ -108,70 +144,296 @@ pub fn find(paths: Vec<str>, window: hound.stamp.Window = hound.stamp.Window.all
     Logs { files, faults: logs.faults, old: logs.old }
 }
 
-/// What one file gave.
-priv struct Piece { file: u64, events: Vec<hound.logs.Caught>, faults: Vec<hound.logs.Fault> }
+/// Bytes of one file for one worker. `from` and `to` are only near where it starts and stops: see `cut`.
+@derive(Copy)
+priv struct Part { file: u64, from: u64, to: u64 }
 
-/// Which files a worker takes together. Plain files are one job: scanning them is faster than any
-/// disk, and a hard disk read in four places at once gives half its throughput. Unpacking is
-/// slower than the disk, so each `.gz` is a job, the largest first to keep workers busy to the end.
-priv fn jobs(files: [hound.logs.LogFile]) -> Vec<Vec<u64>> {
-    let packed = [i for i in 0..files.len() if files[i].name.ends_with(".gz")]
-    packed.sort_by { a, b => files[b].len.cmp(files[a].len) }
-    let out: Vec<Vec<u64>> = [[i for i in 0..files.len() if !files[i].name.ends_with(".gz")]]
-    for i in packed { out.push([i]) }
-    out
+@derive(Copy)
+priv enum Task {
+    Read { part: hound.logs.Part }
+    /// Index into `Shelf.texts`.
+    Search { held: u64 }
 }
 
-/// One pass over every file. Events outside `window` are neither returned nor counted. Memory per worker: one chunk (more only for a
-/// longer line), plus the events of at most `keep` lines per wanted pivot and file.
-pub fn sweep(files: [hound.logs.LogFile], wanted: [hound.logs.Wanted], zone: hound.stamp.Zone, window: hound.stamp.Window = hound.stamp.Window.all(), chunk: u64 = CHUNK) -> hound.logs.Catch needs { std.sys.Fs, std.tasks.Tasks } {
-    let hunt = hound.pivot.Hunt.new([w.pivot.clone() for w in wanted])
-    // Shared, so that a pivot flooding in one file is dropped in all of them.
-    let totals = std.sync.Mutex.new([0 for _ in wanted])
-    let done = std.tasks.par_map_dynamic(jobs(files), 1) { job =>
-        [sweep_file(files[i], i, hunt, wanted, hound.stamp.Context { zone, written: files[i].written }, window, chunk, totals) for i in job]
+/// What one task gave. Its events are numbered as if its text were the whole file.
+priv struct Piece {
+    at: hound.logs.Place
+    events: Vec<hound.logs.Caught>
+    lines: u64
+    faults: Vec<hound.logs.Fault>
+    kept: Vec<hound.logs.Held>
+    /// `kept` has all the text there was.
+    whole: bool
+    /// Bytes read from a file, and the nanoseconds that took.
+    read: u64
+    waited: u64
+}
+
+/// Where the part after the one starting at `from` starts. The last part takes a short rest with it.
+priv fn next_part(from: u64, len: u64, size: u64) -> u64 { if len - from > size + size / 2 { from + size } else { len } }
+
+/// Each item is what a worker takes at a time.
+priv struct Jobs {
+    /// Limited by the processor: each `.gz`, largest first to keep workers busy to the end, then what is
+    /// in memory.
+    packed: Vec<Vec<Task>>
+    /// In file order, so that a hard disk reads in sequence.
+    plain: Vec<Vec<Task>>
+}
+
+/// Without `split`, a plain file goes whole to one worker: finding where to cut it takes seeks.
+priv fn jobs(files: [hound.logs.LogFile], shelf: hound.logs.Shelf, size: u64, split: bool) -> Jobs {
+    let packed = [i for i in 0..files.len() if files[i].name.ends_with(".gz") && !shelf.has(i)]
+    packed.sort_by { a, b => files[b].len.cmp(files[a].len) }
+    let out: Vec<Vec<Task>> = [[.Read { part: Part { file: i, from: 0, to: files[i].len } }] for i in packed]
+    let plain: Vec<Vec<Task>> = []
+    let small: Vec<Task> = []
+    let sum: u64 = 0
+    for i in 0..files.len() {
+        if files[i].name.ends_with(".gz") || shelf.has(i) { continue }
+        let from: u64 = 0
+        loop {
+            let to = if split { next_part(from, files[i].len, size) } else { files[i].len }
+            small.push(.Read { part: Part { file: i, from, to } })
+            sum += to - from
+            if sum >= size {
+                plain.push(move small)
+                small = []
+                sum = 0
+            }
+            if to == files[i].len { break }
+            from = to
+        }
     }
+    if small.len() > 0 { plain.push(move small) }
+    small = []
+    sum = 0
+    for i in 0..shelf.texts.len() {
+        small.push(.Search { held: i })
+        sum += shelf.texts[i].text.len()
+        // Searching memory is several times faster than reading.
+        if sum >= size / 4 {
+            out.push(move small)
+            small = []
+            sum = 0
+        }
+    }
+    if small.len() > 0 { out.push(move small) }
+    Jobs { packed: out, plain }
+}
+
+/// Whether bytes came so slowly that a hard disk must have been turning. One reader in sequence is the
+/// fastest there; from a cache or a solid state disk it is several readers.
+priv fn is_slow(bytes: u64, ns: u64) -> bool { ns > bytes * 4 }
+
+/// Asks the disk itself, by reading from the middle of the largest plain file: the start and the end are
+/// the likeliest to be cached. False when there is too little to share between workers.
+priv fn is_on_slow_disk(files: [hound.logs.LogFile], size: u64) -> bool needs { std.sys.Clock, std.sys.Fs } {
+    let largest: Option<u64> = .None
+    let sum: u64 = 0
+    for i in 0..files.len() {
+        if files[i].name.ends_with(".gz") { continue }
+        sum += files[i].len
+        let more = if largest is .Some(l) { files[i].len > files[l].len } else { true }
+        if more { largest = .Some(i) }
+    }
+    let .Some(l) = largest else { return false }
+    if sum <= size { return false }
+    try {
+        let fd = std.sys.Fs.open(files[l].path, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let some = std.bytes.Bytes.with_capacity(SAMPLE)
+        let start = std.sys.Clock.now()
+        let _ = std.sys.Fs.read_at(fd, files[l].len / 2, SAMPLE, mut some)?
+        is_slow(SAMPLE, std.sys.Clock.now() - start)
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// One pass over every file. Events outside `window` are neither returned nor counted. Files that `shelf`
+/// has are not opened. Memory: `keep`, plus per worker one chunk (more only for a longer line) and the
+/// events of at most `keep` lines per wanted pivot and part.
+pub fn sweep(files: [hound.logs.LogFile], wanted: [hound.logs.Wanted], zone: hound.stamp.Zone, window: hound.stamp.Window = hound.stamp.Window.all(), chunk: u64 = CHUNK, size: u64 = PART, shelf: hound.logs.Shelf = hound.logs.Shelf.new(), keep: u64 = 0) -> hound.logs.Catch needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    let all = hound.pivot.Hunt.new([w.pivot.clone() for w in wanted])
+    // Shared, so that a pivot flooding in one part is dropped in all of them.
+    let totals = std.sync.Mutex.new([0 for _ in wanted])
+    let crawls = is_on_slow_disk(files, size)
+    let queue = jobs(files, shelf, size, !crawls)
+    let next = std.sync.Atomic.new<u64>(0)
+    let ahead = std.sync.Atomic.new<u64>(0)
+    let kept = std.sync.Atomic.new<u64>(0)
+    let slow = std.sync.Atomic.new<bool>(crawls)
+    // Held while reading from a slow disk.
+    let turn = std.sync.Mutex.new(0)
+    let done = std.tasks.run_workers(std.num.min(std.tasks.Tasks.width(), queue.packed.len() + queue.plain.len())) { _ =>
+        let hunt = all.without([])
+        let buf = std.bytes.Bytes.new()
+        let pieces: Vec<Piece> = []
+        let packed = true
+        loop {
+            let more = in_turn(turn, !packed && slow.load(.Relaxed)) { =>
+                let j = if packed { next.fetch_add(1, .Relaxed) } else { ahead.fetch_add(1, .Relaxed) }
+                if j >= (if packed { queue.packed.len() } else { queue.plain.len() }) { return false }
+                let read: u64 = 0
+                let waited: u64 = 0
+                for t in (if packed { queue.packed[j] } else { queue.plain[j] }) {
+                    match t {
+                        .Read { part } => {
+                            let f = files[part.file]
+                            let piece = sweep_part(f, part, size, mut hunt, mut buf, wanted, hound.stamp.Context { zone, written: f.written }, window, chunk, totals, keep, kept)
+                            read += piece.read
+                            waited += piece.waited
+                            pieces.push(piece)
+                        },
+                        .Search { held } => {
+                            let h = shelf.texts[held]
+                            let piece = Piece { at: h.at, events: [], lines: 0, faults: [], kept: [], whole: false, read: 0, waited: 0 }
+                            search(h.text, h.open, mut piece, mut hunt, wanted, hound.stamp.Context { zone, written: files[h.at.file].written }, window, totals)
+                            piece.lines = h.lines
+                            pieces.push(piece)
+                        },
+                    }
+                }
+                if read >= SAMPLE { slow.store(is_slow(read, waited), .Relaxed) }
+                true
+            }
+            if more { continue }
+            if !packed { break }
+            packed = false
+        }
+        pieces
+    }
+    let _ = std.sync.Mutex.into_inner(move turn)
     let pieces: Vec<Piece> = []
     for d in move done { for p in move d { pieces.push(p) } }
-    pieces.sort_by { a, b => a.file.cmp(b.file) }
+    pieces.sort_by { a, b => a.at.cmp(b.at) }
 
-    let c = Catch { events: [], lines: std.sync.Mutex.into_inner(move totals), faults: [] }
+    let c = Catch { events: [], lines: std.sync.Mutex.into_inner(move totals), faults: [], shelf: Shelf { texts: [], whole: [keep > 0 for _ in files] } }
+    for p in pieces { if !p.whole { c.shelf.whole[p.at.file] = false } }
+    let file = std.u64.MAX
+    let above: u64 = 0
+    let broken = false
     for p in move pieces {
+        if p.at.file != file {
+            file = p.at.file
+            above = 0
+            broken = false
+        }
+        // Past a fault the line numbers are unknown.
+        if broken { continue }
+        broken = !p.faults.is_empty()
         for f in p.faults { c.faults.push(f.clone()) }
         for e in move p.events {
-            // A file knows only its own count, so it may have kept events of a pivot that flooded.
+            // A part knows only its own count, so it may have kept events of a pivot that flooded.
             let hold = false
             for w in e.by { if c.lines[w] <= wanted[w].keep { hold = true } }
-            if hold { c.events.push(e) }
+            if !hold { continue }
+            e.event.line += above
+            c.events.push(e)
         }
+        above += p.lines
+        if c.shelf.whole[file] { for h in move p.kept { c.shelf.texts.push(h) } }
     }
     c
 }
 
-priv fn sweep_file(f: hound.logs.LogFile, index: u64, all: hound.pivot.Hunt, wanted: [hound.logs.Wanted], assumed: hound.stamp.Context, window: hound.stamp.Window, chunk: u64, totals: std.sync.Mutex<Vec<u64>>) -> Piece needs { std.sys.Fs } {
-    let piece = Piece { file: index, events: [], faults: [] }
+/// Runs `body`, alone among the workers if asked to.
+priv fn in_turn(turn: std.sync.Mutex<u64>, alone: bool, body: () -> bool) -> bool {
+    if alone { turn.with { _ => body() } } else { body() }
+}
+
+priv fn Place.cmp(a: hound.logs.Place, b: hound.logs.Place) -> Ordering {
+    if a.file != b.file { return a.file.cmp(b.file) }
+    if a.from != b.from { return a.from.cmp(b.from) }
+    a.nth.cmp(b.nth)
+}
+
+/// The first stamped line starting in the `size` bytes from `at`. Parts are cut there, because an event
+/// starts there whatever came before. Both neighbours of a cut ask this and must get the same answer,
+/// so it depends on the file alone. On `.None` there is no cut: the part before `at` goes on past it.
+priv fn cut(fd: std.os.Fd, at: u64, size: u64, assumed: hound.stamp.Context) -> Option<u64> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let want = std.num.min(size, PROBE) + 1
+    let near = std.bytes.Bytes.with_capacity(want)
+    // From the byte before, which tells whether a line starts right at `at`.
+    let _ = std.sys.Fs.read_at(fd, at - 1, want, mut near)?
+    let d: [u8] = near
+    let start = line_end(d, 0) + 1
+    while start < d.len() {
+        let end = line_end(d, start)
+        if end == d.len() { break }
+        if hound.stamp.read(d[start..end], assumed).is_some() { return .Some(at - 1 + start) }
+        start = end + 1
+    }
+    .None
+}
+
+priv fn is_binary(head: [u8]) -> bool {
+    let n = std.num.min(SNIFF, head.len())
+    std.bytes.find_byte(head, 0, n, 0) < n
+}
+
+/// Moves `source` to exactly what `p` covers, or returns false when another part covers it.
+priv fn settle_part(mut source: hound.source.Source, fd: std.os.Fd, len: u64, p: hound.logs.Part, size: u64, assumed: hound.stamp.Context) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if p.from == 0 && p.to == len { return true }
+    if !source.is_plain() { return p.from == 0 }
+    let from = p.from
+    if from > 0 {
+        let head = std.bytes.Bytes.new()
+        let _ = std.sys.Fs.read_at(fd, 0, SNIFF, mut head)?
+        if is_binary(head) { return false }
+        let .Some(c) = cut(fd, from, size, assumed)? else { return false }
+        from = c
+    }
+    let to = p.to
+    while to < len {
+        if cut(fd, to, size, assumed)? is .Some(c) {
+            to = c
+            break
+        }
+        to = next_part(to, len, size)
+    }
+    source.narrow(from, to)
+    true
+}
+
+/// Reads and searches one part. Unpacked text is also kept, if the `kept` bytes of all workers stay within
+/// `most`.
+priv fn sweep_part(f: hound.logs.LogFile, p: hound.logs.Part, size: u64, mut hunt: hound.pivot.Hunt, mut buf: std.bytes.Bytes, wanted: [hound.logs.Wanted], assumed: hound.stamp.Context, window: hound.stamp.Window, chunk: u64, totals: std.sync.Mutex<Vec<u64>>, most: u64, kept: std.sync.Atomic<u64>) -> Piece needs { std.sys.Clock, std.sys.Fs } {
+    let piece = Piece { at: Place { file: p.file, from: p.from, nth: 0 }, events: [], lines: 0, faults: [], kept: [], whole: false, read: 0, waited: 0 }
+    buf.clear()
     try {
         let fd = std.sys.Fs.open(f.path, .Read)?
         defer std.sys.Fs.close_quiet(move fd)
         let source = hound.source.Source.new(fd, f.len)?
-        let hunt = all.without(flooded(wanted, totals, []))
-        let buf = std.bytes.Bytes.new()
-        let sniffed = false
-        let line: u64 = 1
+        // Set aside before unpacking, because part of a file is of no use.
+        let aside = if most > 0 { source.unpacked_len(fd)? } else { 0 }
+        let used: u64 = 0
+        let keeping = aside > 0 && set_aside(kept, aside, most)
+        if !settle_part(mut source, fd, f.len, p, size, assumed)? {
+            return piece
+        }
+        let sniffed = p.from > 0
         let open: Option<hound.stamp.Stamp> = .None
         while !source.is_done() && !hunt.is_empty() {
-            try { source.fill(fd, chunk, mut buf)? } catch {
+            // Growing steps keep a very long line from being searched for its end over and over.
+            let before = buf.len()
+            let start = std.sys.Clock.now()
+            try { source.fill(fd, std.num.max(chunk, buf.len()), mut buf)? } catch {
                 hound.source.Damaged { why } => piece.faults.push(Fault { path: f.path.clone(), why, failed: true }),
                 std.sys.IoError { kind, .. } => {
                     piece.faults.push(Fault { path: f.path.clone(), why: why_failed(kind), failed: true })
                     return piece
                 },
             }
+            // The time to unpack says nothing about the disk.
+            if source.is_plain() {
+                piece.read += buf.len() - before
+                piece.waited += std.sys.Clock.now() - start
+            }
             if !sniffed && buf.len() > 0 {
                 sniffed = true
-                let head = std.num.min(SNIFF, buf.len())
-                if std.bytes.find_byte(buf, 0, head, 0) < head {
+                if is_binary(buf) {
                     piece.faults.push(Fault { path: f.path.clone(), why: "skipped: not a text file", failed: false })
+                    piece.whole = keeping
                     return piece
                 }
             }
@@ -181,19 +443,47 @@ priv fn sweep_file(f: hound.logs.LogFile, index: u64, all: hound.pivot.Hunt, wan
                 done = buf.len()
             }
             let whole = buf.view_range(0, done)
-            let lines: Vec<u64> = [0 for _ in wanted]
-            collect(whole, index, line, open, hunt, wanted, assumed, window, mut lines, mut piece.events)
-            let over = flooded(wanted, totals, lines)
-            if !over.is_empty() { hunt = hunt.without(over) }
+            search(whole, open, mut piece, mut hunt, wanted, assumed, window, totals)
+            let lines = std.bytes.count_byte(whole, '\n')
+            piece.lines += lines
+            if keeping {
+                used += done
+                // The length was that of the last member only.
+                let more = if used > aside { used - aside } else { 0 }
+                keeping = more == 0 || set_aside(kept, more, most)
+                if keeping {
+                    aside += more
+                    let text = std.bytes.Bytes.with_capacity(done)
+                    text.push_bytes(whole)
+                    piece.kept.push(Held { at: Place { file: p.file, from: p.from, nth: piece.kept.len() }, text, open, lines })
+                } else {
+                    let _ = kept.fetch_sub(aside, .Relaxed)
+                    piece.kept = []
+                }
+            }
             let first = hound.stamp.read(whole[0..line_end(whole, 0)], assumed)
             if first.is_some() { open = first }
-            line += std.bytes.count_byte(whole, '\n')
             buf.consume(done)
         }
+        piece.whole = keeping && source.is_done()
     } catch {
         std.sys.IoError { kind, .. } => piece.faults.push(Fault { path: f.path.clone(), why: why_failed(kind), failed: true }),
     }
     piece
+}
+
+priv fn set_aside(kept: std.sync.Atomic<u64>, bytes: u64, most: u64) -> bool {
+    if kept.fetch_add(bytes, .Relaxed) + bytes <= most { return true }
+    let _ = kept.fetch_sub(bytes, .Relaxed)
+    false
+}
+
+/// Adds the events of `text`, which holds only whole ones, to `piece`, and stops looking for what flooded.
+priv fn search(text: [u8], open: Option<hound.stamp.Stamp>, mut piece: Piece, mut hunt: hound.pivot.Hunt, wanted: [hound.logs.Wanted], assumed: hound.stamp.Context, window: hound.stamp.Window, totals: std.sync.Mutex<Vec<u64>>) {
+    let lines: Vec<u64> = [0 for _ in wanted]
+    collect(text, piece.at.file, piece.lines + 1, open, hunt, wanted, assumed, window, mut lines, mut piece.events)
+    let over = flooded(wanted, totals, lines)
+    if hunt.has_any(over) { hunt = hunt.without(over) }
 }
 
 /// Adds `lines`, which may be empty, to the totals, and names the pivots now past their limit.

@@ -59,6 +59,27 @@ priv const CLOCK_KEYS: [str; 6] = ["time", "ts", "timestamp", "@timestamp", "dat
 /// Longer runs are payloads (base64, JWT), not identifiers.
 priv const MAX_VALUE: u64 = 128
 
+priv const WORD: u8 = 1
+/// Holds two word characters together, but is not part of a value at its ends.
+priv const JOINT: u8 = 2
+/// Absent from plain words.
+priv const TELLING: u8 = 4
+
+/// A table, because on base64 payloads a branch per character is mispredicted half the time.
+priv const CLASS: [u8; 256] = classes()
+
+priv fn classes() -> [u8; 256] {
+    let t: [u8; 256] = [0u8; 256]
+    for i in 0..256u64 {
+        let c = i.to_u8()
+        if is_alpha(c) || c == '_' { t[i] = WORD }
+        if is_digit(c) { t[i] = WORD | TELLING }
+        if c == '.' || c == '+' { t[i] = JOINT }
+        if c == '@' || c == '-' { t[i] = JOINT | TELLING }
+    }
+    t
+}
+
 priv fn has(set: [str], s: str) -> bool {
     for x in set { if x.eq(s) { return true } }
     false
@@ -74,8 +95,8 @@ priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
 priv fn is_upper(c: u8) -> bool { c >= 'A' && c <= 'Z' }
 priv fn is_alpha(c: u8) -> bool { is_upper(c) || (c >= 'a' && c <= 'z') }
 priv fn is_hex(c: u8) -> bool { is_digit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') }
-priv fn is_word(c: u8) -> bool { is_digit(c) || is_alpha(c) || c == '_' }
-priv fn is_joint(c: u8) -> bool { c == '.' || c == '@' || c == '+' || c == '-' }
+priv fn is_word(c: u8) -> bool { CLASS[c.to_u64()] & WORD != 0 }
+priv fn is_joint(c: u8) -> bool { CLASS[c.to_u64()] & JOINT != 0 }
 priv fn is_blank(c: u8) -> bool { c == ' ' || c == '\t' }
 priv fn is_quote(c: u8) -> bool { c == '"' || c == '\'' || c == '\\' }
 
@@ -271,13 +292,27 @@ pub fn tokens(line: [u8]) -> Vec<hound.pivot.Token> {
             continue
         }
         let lo = i
-        while i < line.len() && (is_word(line[i]) || is_joint(line[i])) { i += 1 }
+        let seen: u8 = 0
+        while i < line.len() {
+            let class = CLASS[line[i].to_u64()]
+            if class == 0 { break }
+            seen = seen | class
+            i += 1
+        }
+        if seen & TELLING == 0 && !is_assigned(line, lo) { continue }
         let hi = i
         while is_joint(line[hi - 1]) { hi -= 1 }
         if hi - lo > MAX_VALUE || !is_whole(line, lo, hi) { continue }
         if token(line, lo, hi) is .Some(t) { out.push(t) }
     }
     out
+}
+
+/// Whether a separator stands left of the value at `lo`. Without one, a word is prose and never a token;
+/// long events are mostly that, and finding it out from `token` costs ten times more.
+priv fn is_assigned(d: [u8], lo: u64) -> bool {
+    let i = skip_back(d, skip_back(d, lo, true), false)
+    i > 0 && (d[i - 1] == '=' || d[i - 1] == ':' || d[i - 1] == '#')
 }
 
 priv fn token(line: [u8], lo: u64, hi: u64) -> Option<Token> {
@@ -332,8 +367,15 @@ pub struct Hunt {
     priv ids: Vec<u64>
     /// Parallel to `pivots`.
     priv needles: Vec<str>
-    /// `.None` for a single distinct needle, which Aho-Corasick refuses.
-    priv many: Option<regex.AhoCorasick>
+    priv engine: hound.pivot.Engine
+}
+
+/// Finds the leftmost offset where some needle starts.
+priv enum Engine {
+    One
+    /// SIMD, for 2 to 64 distinct needles.
+    Few { teddy: regex.Teddy }
+    Many { aho: regex.AhoCorasick }
 }
 
 pub struct Hit {
@@ -348,6 +390,12 @@ pub fn Hunt.new(move pivots: Vec<hound.pivot.Pivot>) -> hound.pivot.Hunt {
 }
 
 pub fn Hunt.is_empty(h: hound.pivot.Hunt) -> bool { h.pivots.is_empty() }
+
+/// Whether the search still looks for one of `ids`.
+pub fn Hunt.has_any(h: hound.pivot.Hunt, ids: [u64]) -> bool {
+    for i in ids { if h.ids.contains(i) { return true } }
+    false
+}
 
 /// The same search without the pivots of `gone`; the others keep their indices.
 pub fn Hunt.without(h: hound.pivot.Hunt, gone: Vec<u64>) -> hound.pivot.Hunt {
@@ -369,8 +417,11 @@ priv fn build(move pivots: Vec<hound.pivot.Pivot>, move ids: Vec<u64>) -> hound.
         if !distinct.contains(n) { distinct.push(n.clone()) }
         needles.push(n)
     }
-    let many = regex.aho_build(distinct)
-    Hunt { pivots, ids, needles, many }
+    let engine: Engine = match regex.Teddy.from_strs(distinct, false) {
+        .Some(teddy) => .Few { teddy },
+        .None => match regex.aho_build(distinct) { .Some(aho) => .Many { aho }, .None => .One },
+    }
+    Hunt { pivots, ids, needles, engine }
 }
 
 /// The next place in `data` carrying a pivot; `at` moves past its first byte, or to the end.
@@ -381,9 +432,10 @@ pub fn Hunt.next(h: hound.pivot.Hunt, data: [u8], mut at: u64) -> Option<hound.p
     let n = data.len()
     if h.is_empty() { at = n }
     while at < n {
-        let lo = match h.many {
-            .Some(a) => match a.find_bytes_at(data, at) { .Some(s) => s.lo, .None => n },
-            .None => std.bytes.find(data, at, n, h.needles[0]),
+        let lo = match h.engine {
+            .One => std.bytes.find(data, at, n, h.needles[0]),
+            .Few { teddy } => match teddy.find_at(data, at) { .Some(m) => m.lo, .None => n },
+            .Many { aho } => match aho.find_bytes_at(data, at) { .Some(s) => s.lo, .None => n },
         }
         if lo >= n { break }
         at = lo + 1

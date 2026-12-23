@@ -82,15 +82,18 @@ priv struct State {
     mentions: Vec<hound.pivot.Pivot>
 }
 
-pub fn track(q: hound.trail.Query) -> hound.trail.Trail needs { std.sys.Fs, std.tasks.Tasks } {
+pub fn track(q: hound.trail.Query) -> hound.trail.Trail needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
     let logs = hound.logs.find(q.paths, q.window)
     let st = new_state(move logs)
     st.seen.insert(q.scent.clone())
     let frontier: Vec<Lead> = [Lead { pivot: q.scent.clone(), parent: .None, parent_pivot: .None, rival_family: "" }]
-    for _ in 0..=q.hops {
+    let shelf = hound.logs.Shelf.new()
+    for hop in 0..=q.hops {
         if frontier.is_empty() || st.trail.files.is_empty() { break }
         let wanted = [hound.logs.Wanted { pivot: l.pivot.clone(), keep: if trusted(q, l) { std.u64.MAX } else { MAX_LINES } } for l in frontier]
-        let c = hound.logs.sweep(st.trail.files, wanted, q.zone, q.window)
+        // Only the first pass surely reads everything: later ones may stop once every pivot flooded.
+        let c = hound.logs.sweep(st.trail.files, wanted, q.zone, q.window, hound.logs.CHUNK, hound.logs.PART, shelf, if hop == 0 && q.hops > 0 { hound.logs.KEEP } else { 0 })
+        if hop == 0 { shelf = std.mem.replace(mut c.shelf, hound.logs.Shelf.new()) }
         frontier = settle(mut st, q, frontier, move c)
     }
     finish(move st, frontier)

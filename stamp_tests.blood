@@ -20,6 +20,8 @@ test "every supported format reads as the same instant" {
     assert utc("2026-12-23 12:04:01+0000 GET /") == want
     assert utc("10.0.0.1 - - [23/Dec/2026:12:04:01 +0000] \"GET / HTTP/1.1\" 200") == want
     assert utc("{\"level\":\"info\",\"time\":\"2026-12-23T12:04:01Z\"}") == want
+    assert utc("{\"log\":\"a \\\",\\\"time\\\":\\\"2001-01-01T00:00:00Z\\\"}\\n\",\"stream\":\"stdout\",\"time\":\"2026-12-23T12:04:01Z\"}") == want
+    assert utc("{\"log\":\"a\\n\",\"time\":\"2026-12-23T12:04:01Z\",\"attrs\":{\"a\":\",\"}}") == want
     assert utc("{\"ts\":1798027441,\"msg\":\"x\"}") == want
     assert utc("{\"ts\":1798027441000,\"msg\":\"x\"}") == want
     assert utc("{\"ts\":1798027441}") == want

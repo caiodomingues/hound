@@ -26,7 +26,7 @@ pub enum Hound {
 
 /// Grep's convention: 0 found, 1 nothing found, 2 when an input could not be read or was misused.
 /// `now` is the time `--since 2h` counts from, in nanoseconds.
-pub fn run(args: Vec<str>, now: i64) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+pub fn run(args: Vec<str>, now: i64) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
     try {
         let .Track { scent, paths, hops, through, zone, since, until, json } = cli.parse<hound.Hound>(args)?
         let z = hound.stamp.Zone.parse(zone)?

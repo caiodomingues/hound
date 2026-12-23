@@ -3,7 +3,7 @@ namespace hound.hound_tests
 /// 2026-12-23T12:05:00Z
 const NOW: i64 = 1_798_027_500_000_000_000
 
-fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } { hound.run(args, NOW) }
+fn run(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } { hound.run(args, NOW) }
 
 fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all("/logs")?
@@ -30,7 +30,7 @@ fn story() needs { std.sys.Fs } fails { std.sys.IoError } {
 }
 
 test "hops from a request to its job, across formats, in time order" {
-    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.MemFs } {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.MemFs } {
         story()?
         let t = hound.trail.track(query("req_8f2a")?)
         assert at(t) == "nginx.log:1 worker.log:1 api.json:1 worker.log:3"
@@ -41,7 +41,7 @@ test "hops from a request to its job, across formats, in time order" {
 }
 
 test "zero hops is a search, and says what it left" {
-    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.MemFs } {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.MemFs } {
         story()?
         let t = hound.trail.track(query("req_8f2a", 0)?)
         assert at(t) == "nginx.log:1 worker.log:1"
@@ -50,7 +50,7 @@ test "zero hops is a search, and says what it left" {
 }
 
 test "the report and the exit status" {
-    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.MemFs, std.sys.Stdio.Capture } {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Stdio.Capture } {
         story()?
         assert run(["track", "req_8f2a", "/logs"]) == 0
         let out = std.sys.Stdio.Capture.stdout_text()?
@@ -68,7 +68,7 @@ test "the report and the exit status" {
 }
 
 test "every JSON line is valid, whatever the log holds" {
-    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.MemFs, std.sys.Stdio.Capture } {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Stdio.Capture } {
         std.sys.Fs.make_dir_all("/logs")?
         std.sys.Fs.write("/logs/a.log", b"2026-12-23 12:00:00 req_8f2a \xff\xfe \"q\" \x1b[31m\n")?
         assert run(["track", "req_8f2a", "/logs", "--json"]) == 0
@@ -82,7 +82,7 @@ test "every JSON line is valid, whatever the log holds" {
 }
 
 test "terminal escapes in a log do not reach the terminal" {
-    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.MemFs, std.sys.Stdio.Capture } {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Stdio.Capture } {
         std.sys.Fs.make_dir_all("/logs")?
         std.sys.Fs.write("/logs/a.log", b"2026-12-23 12:00:00 req_8f2a \x1b[31m\n")?
         let _ = run(["track", "req_8f2a", "/logs"])
@@ -97,7 +97,7 @@ fn busy_user() needs { std.sys.Fs } fails { std.sys.IoError } {
 }
 
 test "a user shared by many requests is refused even in a tiny log" {
-    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.MemFs } {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.MemFs } {
         busy_user()?
         let t = hound.trail.track(query("req_0002")?)
         assert fate(t, "user=4242") == .Some(.Shared { lines: 9, rivals: 8, family: "req" })
@@ -106,7 +106,7 @@ test "a user shared by many requests is refused even in a tiny log" {
 }
 
 test "through overrules the hub rule" {
-    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.MemFs } {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.MemFs } {
         busy_user()?
         let t = hound.trail.track(query("req_0002", 1, ["user=4242"])?)
         assert t.found.len() == 9
@@ -114,7 +114,7 @@ test "through overrules the hub rule" {
 }
 
 test "a flooding pivot is refused and adds nothing" {
-    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.MemFs } {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.MemFs } {
         let text = "2026-12-23 12:00:00 req_8f2a shard=s1\n"
         for i in 0..500 { text.push("2026-12-23 12:00:01 tick=x$i shard=s1\n") }
         put("/logs/a.log", text)?
@@ -125,7 +125,7 @@ test "a flooding pivot is refused and adds nothing" {
 }
 
 test "a pivot that floods in one file does not hide another pivot in the next" {
-    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.MemFs } {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.MemFs } {
         let text = "2026-12-23 12:00:00 req_8f2a shard=s1 job=77\n"
         for i in 0..500 { text.push("2026-12-23 12:00:01 tick=x$i shard=s1\n") }
         put("/logs/a.log", text)?
@@ -135,7 +135,7 @@ test "a pivot that floods in one file does not hide another pivot in the next" {
 }
 
 test "a request in a container log leaves its measures alone" {
-    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.MemFs } {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.MemFs } {
         put("/logs/a.log", "{\"log\":\"{\\\"requestId\\\":\\\"req_8f2a\\\",\\\"statusCode\\\":200,\\\"durationMs\\\":32,\\\"orderId\\\":\\\"991\\\"}\\n\",\"stream\":\"stdout\",\"time\":\"2026-12-23T12:00:00.5Z\"}\n")?
         let t = hound.trail.track(query("req_8f2a", 0)?)
         assert [s.label.clone() for s in t.steps] == ["req_8f2a", "order=991"]
@@ -144,7 +144,7 @@ test "a request in a container log leaves its measures alone" {
 }
 
 test "a scent that is a hub is shown whole and not hopped from" {
-    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.MemFs } {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.MemFs } {
         let text = ""
         for i in 0..300 { text.push("2026-12-23 12:00:01 host=web1 job=${1000 + i}\n") }
         put("/logs/a.log", text)?
@@ -156,7 +156,7 @@ test "a scent that is a hub is shown whole and not hopped from" {
 }
 
 test "prose mentions are reported, not followed" {
-    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.MemFs } {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.MemFs } {
         put("/logs/a.log", "2026-12-23 12:00:00 req_8f2a created job 991\n2026-12-23 12:00:01 job=991 done\n")?
         let t = hound.trail.track(query("req_8f2a")?)
         assert t.found.len() == 1
@@ -166,7 +166,7 @@ test "prose mentions are reported, not followed" {
 }
 
 test "the scent is not reported as a mention of itself" {
-    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.MemFs } {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.MemFs } {
         put("/logs/a.log", "2026-12-23 12:00:00 Session: 3129_4262 opened\n")?
         let t = hound.trail.track(query("3129_4262")?)
         assert t.found.len() == 1 && t.mentioned.is_empty()
@@ -174,7 +174,7 @@ test "the scent is not reported as a mention of itself" {
 }
 
 test "binary, empty, missing and unstamped inputs do not end the run" {
-    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.MemFs } {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.MemFs } {
         put("/logs/empty.log", "")?
         std.sys.Fs.write("/logs/z.bin", b"\x7f\x00req_8f2a")?
         put("/logs/plain.log", "one\nreq_8f2a two\nthree")?
@@ -192,7 +192,7 @@ fn gzip(text: [u8]) -> Vec<u8> {
 }
 
 test "a rotated log is read like the plain one, across chunks and members" {
-    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.MemFs } {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/logs")?
         let text = "2026-12-23 12:00:00 req_8f2a job=991\n"
         for i in 0..60_000 { text.push("2026-12-23 12:00:01 tick $i of nothing much\n") }
@@ -207,7 +207,7 @@ test "a rotated log is read like the plain one, across chunks and members" {
 }
 
 test "a cut or corrupt gzip keeps what came before and fails the run" {
-    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.MemFs } {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/logs")?
         let whole = gzip("2026-12-23 12:00:00 req_8f2a\n")
         whole.push_bytes(b"trailing junk")
@@ -220,7 +220,7 @@ test "a cut or corrupt gzip keeps what came before and fails the run" {
 }
 
 test "an archive is still binary once unpacked" {
-    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.MemFs } {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.MemFs } {
         std.sys.Fs.make_dir_all("/logs")?
         std.sys.Fs.write("/logs/a.tgz", gzip(b"a.log\x00\x00req_8f2a\n"))?
         let t = hound.trail.track(query("req_8f2a")?)
@@ -243,7 +243,7 @@ fn utf16(text: str, big: bool) -> Vec<u8> {
 test "UTF-16 reads as text in either byte order, whatever the chunk" {
     for big in [false, true] {
         for chunk in [1u64, 2, 3, 7, 1000] {
-            provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.MemFs } {
+            provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.MemFs } {
                 std.sys.Fs.make_dir_all("/logs")?
                 std.sys.Fs.write("/logs/a.log", utf16("2026-12-23 12:00:00 ação \u{1f43a} req_8f2a\r\n", big))?
                 let files = hound.logs.find(["/logs"]).files
@@ -267,14 +267,14 @@ test "many workers report what one does" (seed: u64) {
     }
     let shown: Vec<str> = []
     for _ in 0..3 {
-        provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.MemFs, std.sys.Stdio.Capture } {
+        provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Stdio.Capture } {
             std.sys.Fs.make_dir_all("/logs")?
             for i in 0..texts.len() { std.sys.Fs.write("/logs/$i.log.gz", gzip(texts[i]))? }
             let _ = run(["track", "req_0001", "/logs", "--json"])
             shown.push(std.sys.Stdio.Capture.stdout_text()?)
         }
     }
-    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic, std.sys.MemFs, std.sys.Stdio.Capture } {
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic, std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Stdio.Capture } {
         std.sys.Fs.make_dir_all("/logs")?
         for i in 0..texts.len() { std.sys.Fs.write("/logs/$i.log.gz", gzip(texts[i]))? }
         let _ = run(["track", "req_0001", "/logs", "--json"])
@@ -283,7 +283,7 @@ test "many workers report what one does" (seed: u64) {
 }
 
 test "a window leaves out lines, counts and whole files" {
-    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.MemFs, std.sys.Stdio.Capture } {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Stdio.Capture } {
         let text = "2026-12-23 09:00:00 req_8f2a job=991\n2026-12-23 12:04:01 req_8f2a user=7\n"
         for i in 0..300 { text.push("2026-12-23 09:00:01 user=7 n=x$i\n") }
         text.push("2026-12-23 12:04:02 user=7 bye\n")
@@ -303,7 +303,7 @@ test "a window leaves out lines, counts and whole files" {
 }
 
 test "a container log reads as the program printed it, a stack trace as one event" {
-    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.MemFs, std.sys.Stdio.Capture } {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Stdio.Capture } {
         let text = ""
         for m in ["{\\\"requestId\\\":\\\"req_8f2a\\\"}", "\\u001b[31mTypeError\\u001b[0m in req_8f2a {", "    at a.js:1", "\\tat b.js:2", "}", "Caused by: Refused", "next"] {
             text.push("{\"log\":\"$m\\n\",\"stream\":\"stderr\",\"time\":\"2026-12-23T12:00:00.5Z\"}\n")
@@ -317,6 +317,37 @@ test "a container log reads as the program printed it, a stack trace as one even
     }
 }
 
+/// Every reading is a second after the last, so all disks look slow.
+layer Crawl: std.sys.Clock {
+    let ticks: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    fn now() -> u64 { ticks.fetch_add(1_000_000_000, .Relaxed) }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: NOW } }
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(d: std.time.Duration) {}
+}
+
+test "a large file split between workers keeps its line numbers, and is still skipped when binary" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.MemFs } {
+        let z = hound.stamp.Zone.parse("Z")?
+        let want = [hound.logs.Wanted { pivot: hound.pivot.of_scent("req_8f2a")?, keep: 9 }]
+        // Longer than a part without a single time in it.
+        let trace = ""
+        for i in 0..400 { trace.push("    at frame $i\n") }
+        put("/logs/a.log", "2026-12-23 12:00:00 start\n${trace}2026-12-23 12:00:01 req_8f2a\n${trace}    at req_8f2a\n2026-12-23 12:00:02 req_8f2a\n")?
+        put("/logs/b.log", "\u{0}\n2026-12-23 12:00:00 start\n${trace}2026-12-23 12:00:01 req_8f2a\n")?
+        let files = hound.logs.find(["/logs"]).files
+        for size in [64u64, 1000, 5000] {
+            let c = hound.logs.sweep(files, want, z, hound.stamp.Window.all(), hound.logs.CHUNK, size)
+            // Read by one worker at a time.
+            let crawled = provide { Crawl } { hound.logs.sweep(files, want, z, hound.stamp.Window.all(), hound.logs.CHUNK, size) }
+            for c in [c, crawled] {
+                assert [e.event.line for e in c.events] == [402, 804]
+                assert c.lines == [3] && c.faults.len() == 1 && !c.faults[0].failed
+            }
+        }
+    }
+}
+
 /// The chunk size is an accident of reading: it must never show in the result.
 test "chunk size does not change what is caught" (seed: u64) {
     let random = std.tape.fresh(seed)
@@ -325,16 +356,38 @@ test "chunk size does not change what is caught" (seed: u64) {
     let text = ""
     for _ in 0..random.pick(20) { text.push(parts[random.pick(parts.len())]) }
     let chunk = 64 + random.pick(600)
-    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.MemFs } {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.MemFs } {
         put("/logs/a.log", text)?
+        std.sys.Fs.make_dir_all("/packed")?
         let z = hound.stamp.Zone.parse("Z")?
         let files = hound.logs.find(["/logs"]).files
         let want = [hound.logs.Wanted { pivot: hound.pivot.of_scent("job=991")?, keep: 1000 }]
         let whole = hound.logs.sweep(files, want, z)
         let split = hound.logs.sweep(files, want, z, hound.stamp.Window.all(), chunk)
         assert whole.lines == split.lines
+        // Where a file is cut between workers must not show either, not even in long events.
+        let shared = hound.logs.sweep(files, want, z, hound.stamp.Window.all(), hound.logs.CHUNK, 16 + random.pick(300))
+        assert whole.lines == shared.lines && whole.events.len() == shared.events.len()
+        for i in 0..whole.events.len() {
+            let a = whole.events[i].event
+            let b = shared.events[i].event
+            assert a.line == b.line && a.when == b.when && std.bytes.eq(a.text, b.text)
+        }
         let longest: u64 = 0
         for e in whole.events { longest = std.num.max(longest, e.event.text.len() + e.event.cut) }
+        // Nor whether a pass reads the file or what an earlier one kept of it.
+        let packed = gzip(text)
+        packed.push_bytes(gzip(text))
+        std.sys.Fs.write("/packed/a.gz", packed)?
+        files = hound.logs.find(["/packed"]).files
+        let first = hound.logs.sweep(files, want, z, hound.stamp.Window.all(), chunk, 16 + random.pick(300), hound.logs.Shelf.new(), random.pick(4 * text.len() + 2))
+        let again = hound.logs.sweep(files, want, z, hound.stamp.Window.all(), chunk, 16 + random.pick(300), first.shelf)
+        assert first.lines == again.lines && first.events.len() == again.events.len()
+        for i in 0..first.events.len() {
+            let a = first.events[i].event
+            let b = again.events[i].event
+            assert a.line == b.line && a.when == b.when && std.bytes.eq(a.text, b.text)
+        }
         // An event that fills a chunk is split by design. The two bytes are its line break.
         if longest + 2 < chunk {
             assert whole.events.len() == split.events.len()

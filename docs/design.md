@@ -34,9 +34,24 @@ Keys such as `trace` skip it, because joining many requests is their purpose.
 A pivot past the line limit is refused whatever its exact count, so the sweep drops it from the search
 at once. Without that, one `status=200` makes every line a candidate for the rest of the pass.
 
-**One plain file at a time, gzip in parallel.** Scanning plain text outruns any disk, and on a hard
-disk four concurrent readers got 70 MB/s where one got 125. Warm, four readers save 0.2 s on 670 MB.
-Unpacking is slower than a disk, so there the workers pay off: 63 MB of `.gz` went from 1.4 s to 0.5 s.
+**Large files are cut into parts of about 4 MB.** Workers take them in file order, and each `.gz` whole.
+A cut is only made at a line with a time, since an event starts there whatever came before it; both
+neighbours find the cut by reading the same bytes. Where 32 KB have no such line there is no cut, and the
+part before goes on. So a file without any times is read by one worker.
+
+**Files are read, not mapped.** Most of a pass over cached files is the kernel copying them: of 50 ms for
+306 MB on one thread, reading took 37, searching 7 and counting lines 5. Mapping would save part of that, but
+`copytruncate` rotation may shorten a log at any time, and a mapped read past the new end kills the process.
+
+**Slow disks get one reader.** Several workers reading one hard disk make it seek:
+four got 70 MB/s where one got 125. The sweep times a read
+from the middle of the largest plain file. Below 250 MB/s it leaves files whole and lets one worker read at a
+time; the speed of each job after that decides for the next one. Faster files, cached ones above
+all, are read by all workers.
+
+**Only unpacked text is kept between passes.** Up to 256 MB, and only whole files, with room set aside from the
+length in the gzip trailer. Plain files are not kept: copying them from the page cache again is cheaper than
+filling new memory once.
 
 **A window is a smaller log.** Lines outside `--since`/`--until` are not counted either, so the hub rule
 judges what the user asked about. Lines without a time stay in: nothing says they are outside.
@@ -73,4 +88,3 @@ index from identifier hashes to events. The rescan was the base by both readings
 - The limits 200 and 3 held up on 730 MB of logs from two small production servers: they refused users
   and content shared by many requests. Larger systems are untested.
 - `--follow`: tail with the settled pivots as a fixed `Hunt`; new pivots apply forward only.
-- Keeping unpacked `.gz` text between passes, within a memory budget, would make hops over them cheaper.
