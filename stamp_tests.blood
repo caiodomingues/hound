@@ -3,7 +3,7 @@ namespace hound.stamp_tests
 /// 2026-12-23T12:04:01Z
 const WRITTEN: i64 = 1_798_027_441_000_000_000
 
-fn ctx(z: hound.stamp.Zone, until: i64 = WRITTEN) -> hound.stamp.Context { hound.stamp.Context { zone: z, until } }
+fn ctx(z: hound.stamp.Zone, until: i64 = WRITTEN) -> hound.stamp.Context { hound.stamp.Context { zone: z, written: until } }
 
 fn utc(line: str, zone: str = "+00:00") -> str {
     let z = try { hound.stamp.Zone.parse(zone)? } catch { hound.stamp.BadZone { .. } => { return "bad zone" } }
@@ -36,6 +36,20 @@ test "syslog takes the last year its file allows" {
     assert utc("Feb 29 01:02:03 web x") == "2024-02-29T01:02:03Z assumed"
     assert utc("Dec 32 12:04:01 web x") == "none"
     assert hound.stamp.read("Dec 23 12:04:01 web x", ctx(hound.stamp.Zone.parse("Z")?, 0)).is_none()
+}
+
+fn at(text: str) -> i64 {
+    try { hound.stamp.moment(text, hound.stamp.Zone.parse("-03:00")?, WRITTEN)? } catch { hound.stamp.BadMoment { .. } => -1, hound.stamp.BadZone { .. } => -2 }
+}
+
+test "a moment is a time ago or a date" {
+    assert at("90m") == WRITTEN - 5400 * 1_000_000_000
+    assert at("2d") == WRITTEN - 172_800 * 1_000_000_000
+    assert at("2026-12-23T09:04:01") == WRITTEN
+    assert at("2026-12-23 09:04") == WRITTEN - 1_000_000_000
+    assert at("2026-12-23T12:04:01Z") == WRITTEN
+    assert at("2026-12-23") == WRITTEN - (9 * 3600 + 241) * 1_000_000_000
+    for bad in ["", "h", "5", "5y", "yesterday", "2026-02-30", "2026-12-23T09:04:01 x", "2026-12-23T9"] { assert at(bad) == -1 }
 }
 
 test "fractions keep their value" {

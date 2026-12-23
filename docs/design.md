@@ -38,6 +38,12 @@ at once. Without that, one `status=200` makes every line a candidate for the res
 disk four concurrent readers got 70 MB/s where one got 125. Warm, four readers save 0.2 s on 670 MB.
 Unpacking is slower than a disk, so there the workers pay off: 63 MB of `.gz` went from 1.4 s to 0.5 s.
 
+**A window is a smaller log.** Lines outside `--since`/`--until` are not counted either, so the hub rule
+judges what the user asked about. Lines without a time stay in: nothing says they are outside.
+
+**Docker is unwrapped late.** Search and tokens work on the raw bytes, because a hunt must find every token
+where it was seen. Only the text report shows the decoded message.
+
 **Nothing is dropped silently.** Reports match on `Fate` without a catch-all, so a new outcome does not
 compile until both formats show it.
 

@@ -2,14 +2,29 @@
 namespace hound.stamp
 
 pub struct BadZone { pub text: str }
+pub struct BadMoment { pub text: str }
 
 @derive(Copy, Eq)
 pub struct Zone { priv east_s: i64 }
 
-/// What a line's time may leave unsaid. `until` is when the file was last written, in nanoseconds:
+/// What a line's time may leave unsaid. `written` is when the file was last written, in nanoseconds:
 /// syslog names no year, and no line is later than its file.
 @derive(Copy)
-pub struct Context { pub zone: hound.stamp.Zone, pub until: i64 }
+pub struct Context { pub zone: hound.stamp.Zone, pub written: i64 }
+
+/// Both ends included, in nanoseconds.
+@derive(Copy)
+pub struct Window { pub from: i64, pub to: i64 }
+
+pub fn Window.all() -> hound.stamp.Window { Window { from: std.i64.MIN, to: std.i64.MAX } }
+
+/// True for a line without a time too: nothing says that it is outside.
+pub fn Window.holds(w: hound.stamp.Window, when: Option<hound.stamp.Stamp>) -> bool {
+    match when {
+        .Some(s) => s.ns >= w.from && s.ns <= w.to,
+        .None => true,
+    }
+}
 
 /// `zoned` is false when the line named no zone and a `Zone` was assumed.
 @derive(Copy, Eq)
@@ -109,13 +124,13 @@ priv fn month(name: [u8]) -> Option<i64> {
 }
 
 /// `Dec 23 12:04:01` or `Dec  3 12:04:01` opening the line, in the last year that is not after
-/// `until`. A day of slack covers a zone assumed wrongly and a copy whose clock ran behind.
+/// `written`. A day of slack covers a zone assumed wrongly and a copy whose clock ran behind.
 priv fn syslog(d: [u8], assumed: hound.stamp.Context) -> Option<hound.stamp.Stamp> {
-    if d.len() < 15 || d[3] != ' ' || d[6] != ' ' || assumed.until <= 0 { return .None }
+    if d.len() < 15 || d[3] != ' ' || d[6] != ' ' || assumed.written <= 0 { return .None }
     let .Some(mo) = month(d[0..3]) else { return .None }
     let .Some(day) = (if d[4] == ' ' { digits(d, 5, 1) } else { digits(d, 4, 2) }) else { return .None }
     let .Some(c) = clock_at(d, 7) else { return .None }
-    let last = assumed.until + 86_400_000_000_000
+    let last = assumed.written + 86_400_000_000_000
     let year = std.time.at_offset(std.time.Timestamp { ns: last }, 0).date.year.to_i64()
     // Eight years always hold a 29 February.
     for back in 0..8 {
@@ -124,6 +139,32 @@ priv fn syslog(d: [u8], assumed: hound.stamp.Context) -> Option<hound.stamp.Stam
         if ns <= last { return .Some(Stamp { ns, zoned: false }) }
     }
     .None
+}
+
+/// A moment as typed: `90m` before `now` (`s`, `m`, `h`, `d`, `w`), or `2026-12-23` with an optional
+/// `T12:04`, `:01` and zone. What is left out is zero.
+pub fn moment(text: str, zone: hound.stamp.Zone, now: i64) -> i64 fails { hound.stamp.BadMoment } {
+    if ago(text) is .Some(ns) { return now - ns }
+    let d: [u8] = text
+    let full = if d.len() == 10 { "${text}T00:00:00" } else if d.len() == 16 { "$text:00" } else { text.clone() }
+    let whole: [u8] = full
+    if iso_at(whole, 0, Context { zone, written: 0 }) is .Some(s) && ends_at(whole) { return s.ns }
+    fail hound.stamp.BadMoment { text: text.clone() }
+}
+
+/// Nothing but a clock and a zone follows the date of `d`.
+priv fn ends_at(d: [u8]) -> bool {
+    let .Some(c) = clock_at(d, 11) else { return false }
+    if zone_at(d, c.4) is .Some(z) { z.1 == d.len() } else { c.4 == d.len() }
+}
+
+priv fn ago(d: [u8]) -> Option<i64> {
+    // Six digits of weeks still fit in nanoseconds.
+    if d.len() < 2 || d.len() > 5 { return .None }
+    let .Some(n) = digits(d, 0, d.len() - 1) else { return .None }
+    let unit = d[d.len() - 1]
+    let seconds: i64 = if unit == 's' { 1 } else if unit == 'm' { 60 } else if unit == 'h' { 3600 } else if unit == 'd' { 86400 } else if unit == 'w' { 604_800 } else { return .None }
+    .Some(n * seconds * 1_000_000_000)
 }
 
 /// `23/Dec/2026:12:04:01 +0000` at `at`.
@@ -147,6 +188,16 @@ priv fn epoch(v: f64) -> Option<i64> {
     .Some((ns / 1000.0).to_i64() * 1000)
 }
 
+/// How a line of a Docker `json-file` log opens; the message follows, as a JSON string.
+pub const DOCKER: str = "{\"log\":\""
+
+/// The message is indented, closes a bracket opened above, or is blank.
+priv fn continues(message: [u8]) -> bool {
+    if message.is_empty() { return false }
+    let c = message[0]
+    c == ' ' || c == '}' || c == ']' || c == ')' || std.bytes.starts_with(message, "\\t") || std.bytes.starts_with(message, "\\n")
+}
+
 priv fn in_json(line: [u8], assumed: hound.stamp.Context) -> Option<hound.stamp.Stamp> {
     try {
         let c = std.json.Cursor.new(line)
@@ -166,10 +217,14 @@ priv fn in_json(line: [u8], assumed: hound.stamp.Context) -> Option<hound.stamp.
 
 /// The stamp heading `line`, or `.None` for a line that continues the event above it.
 ///
-/// Indented lines never start an event: a date inside a stack trace is not a new event.
+/// Indented lines never start an event: a date inside a stack trace is not a new event. Docker
+/// stamps every line of one, so there the message decides.
 pub fn read(line: [u8], assumed: hound.stamp.Context) -> Option<hound.stamp.Stamp> {
     if line.is_empty() || line[0] == ' ' || line[0] == '\t' { return .None }
-    if line[0] == '{' { return in_json(line, assumed) }
+    if line[0] == '{' {
+        if std.bytes.starts_with(line, DOCKER) && continues(line[DOCKER.len()..]) { return .None }
+        return in_json(line, assumed)
+    }
     if syslog(line, assumed) is .Some(s) { return .Some(s) }
     for i in 0..std.num.min(WINDOW, line.len()) {
         if line[i] < '0' || line[i] > '9' || (i > 0 && line[i - 1] >= '0' && line[i - 1] <= '9') { continue }

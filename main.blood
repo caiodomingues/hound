@@ -15,21 +15,29 @@ pub enum Hound {
         through: Vec<str>,
         @cli.Command(help: "Offset for times without a zone, and for display", default: "+00:00")
         zone: str,
+        @cli.Command(help: "Only from this time on: 90m, 2h, 3d ago, or 2026-12-23T12:04")
+        since: Option<str>,
+        @cli.Command(help: "Only up to this time")
+        until: Option<str>,
         @cli.Command(help: "Print one JSON object per line")
         json: bool,
     },
 }
 
 /// Grep's convention: 0 found, 1 nothing found, 2 when an input could not be read or was misused.
-pub fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+/// `now` is the time `--since 2h` counts from, in nanoseconds.
+pub fn run(args: Vec<str>, now: i64) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
     try {
-        let .Track { scent, paths, hops, through, zone, json } = cli.parse<hound.Hound>(args)?
+        let .Track { scent, paths, hops, through, zone, since, until, json } = cli.parse<hound.Hound>(args)?
         let z = hound.stamp.Zone.parse(zone)?
+        let window = hound.stamp.Window.all()
+        if since is .Some(s) { window.from = hound.stamp.moment(s, z, now)? }
+        if until is .Some(u) { window.to = hound.stamp.moment(u, z, now)? }
         let allowed: Vec<hound.pivot.Pivot> = []
         for t in through { allowed.push(hound.pivot.of_scent(t)?) }
         let t = hound.trail.track(hound.trail.Query {
             scent: hound.pivot.of_scent(scent)?, paths: if paths.is_empty() { ["."] } else { paths.clone() },
-            hops, through: allowed, zone: z,
+            hops, through: allowed, zone: z, window,
         })
         let failed = false
         for f in t.faults {
@@ -41,11 +49,12 @@ pub fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Ta
     } catch {
         std.sys.IoError { .. } => { std.sys.Stdio.eprintln("hound: cannot write the report"); 2 },
         hound.stamp.BadZone { text } => { std.sys.Stdio.eprintln("hound: bad --zone '$text', want +HH:MM"); 2 },
+        hound.stamp.BadMoment { text } => { std.sys.Stdio.eprintln("hound: bad time '$text', want 90m, 2h, 3d, 2026-12-23 or 2026-12-23T12:04"); 2 },
         hound.pivot.BadScent { why } => { std.sys.Stdio.eprintln("hound: $why"); 2 },
         u => cli.report(u),
     }
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
-    provide { std.tasks.Tasks = std.tasks.PoolTasks } { run(std.os.args()) }
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } { run(std.os.args(), std.sys.Clock.wall().ns) }
 }

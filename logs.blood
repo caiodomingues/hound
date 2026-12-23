@@ -15,7 +15,7 @@ pub struct LogFile {
 @derive(Eq)
 pub struct Fault { pub path: str, pub why: str, pub failed: bool }
 
-pub struct Logs { pub files: Vec<hound.logs.LogFile>, pub faults: Vec<hound.logs.Fault> }
+pub struct Logs { pub files: Vec<hound.logs.LogFile>, pub faults: Vec<hound.logs.Fault>, pub old: u64 }
 
 /// A stamped line plus the unstamped lines after it. While a file has shown no stamp yet, each
 /// line is its own event with `when: .None`.
@@ -65,9 +65,10 @@ priv fn why_failed(kind: std.sys.IoKind) -> str {
 }
 
 /// Walks `paths` into a sorted, duplicate-free file list. Ignore files are not honoured, because
-/// logs are routinely git-ignored.
-pub fn find(paths: Vec<str>) -> hound.logs.Logs needs { std.sys.Fs } {
-    let logs = Logs { files: [], faults: [] }
+/// logs are routinely git-ignored. A file last written before `window` holds nothing inside it, so it
+/// is left out and counted in `old`.
+pub fn find(paths: Vec<str>, window: hound.stamp.Window = hound.stamp.Window.all()) -> hound.logs.Logs needs { std.sys.Fs } {
+    let logs = Logs { files: [], faults: [], old: 0 }
     let roots: Vec<str> = []
     for p in paths {
         // The walk reports a missing root as a bare message, without the reason.
@@ -86,6 +87,11 @@ pub fn find(paths: Vec<str>) -> hound.logs.Logs needs { std.sys.Fs } {
         if !(e.kind is .File) { continue }
         try {
             let st = std.sys.Fs.stat(e.path)?
+            // Zero is a file system that keeps no dates.
+            if st.modified.ns > 0 && st.modified.ns < window.from {
+                logs.old += 1
+                continue
+            }
             let name = if e.rel.is_empty() { e.name.clone() } else { e.rel.clone() }
             logs.files.push(LogFile { path: e.path.clone(), name, len: st.len, written: st.modified.ns })
         } catch {
@@ -99,7 +105,7 @@ pub fn find(paths: Vec<str>) -> hound.logs.Logs needs { std.sys.Fs } {
         if files.len() > 0 && files[files.len() - 1].path.eq(f.path) { continue }
         files.push(f)
     }
-    Logs { files, faults: logs.faults }
+    Logs { files, faults: logs.faults, old: logs.old }
 }
 
 /// What one file gave.
@@ -116,14 +122,14 @@ priv fn jobs(files: [hound.logs.LogFile]) -> Vec<Vec<u64>> {
     out
 }
 
-/// One pass over every file. Memory per worker: one chunk (more only for a
+/// One pass over every file. Events outside `window` are neither returned nor counted. Memory per worker: one chunk (more only for a
 /// longer line), plus the events of at most `keep` lines per wanted pivot and file.
-pub fn sweep(files: [hound.logs.LogFile], wanted: [hound.logs.Wanted], zone: hound.stamp.Zone, chunk: u64 = CHUNK) -> hound.logs.Catch needs { std.sys.Fs, std.tasks.Tasks } {
+pub fn sweep(files: [hound.logs.LogFile], wanted: [hound.logs.Wanted], zone: hound.stamp.Zone, window: hound.stamp.Window = hound.stamp.Window.all(), chunk: u64 = CHUNK) -> hound.logs.Catch needs { std.sys.Fs, std.tasks.Tasks } {
     let hunt = hound.pivot.Hunt.new([w.pivot.clone() for w in wanted])
     // Shared, so that a pivot flooding in one file is dropped in all of them.
     let totals = std.sync.Mutex.new([0 for _ in wanted])
     let done = std.tasks.par_map_dynamic(jobs(files), 1) { job =>
-        [sweep_file(files[i], i, hunt, wanted, hound.stamp.Context { zone, until: files[i].written }, chunk, totals) for i in job]
+        [sweep_file(files[i], i, hunt, wanted, hound.stamp.Context { zone, written: files[i].written }, window, chunk, totals) for i in job]
     }
     let pieces: Vec<Piece> = []
     for d in move done { for p in move d { pieces.push(p) } }
@@ -142,7 +148,7 @@ pub fn sweep(files: [hound.logs.LogFile], wanted: [hound.logs.Wanted], zone: hou
     c
 }
 
-priv fn sweep_file(f: hound.logs.LogFile, index: u64, all: hound.pivot.Hunt, wanted: [hound.logs.Wanted], assumed: hound.stamp.Context, chunk: u64, totals: std.sync.Mutex<Vec<u64>>) -> Piece needs { std.sys.Fs } {
+priv fn sweep_file(f: hound.logs.LogFile, index: u64, all: hound.pivot.Hunt, wanted: [hound.logs.Wanted], assumed: hound.stamp.Context, window: hound.stamp.Window, chunk: u64, totals: std.sync.Mutex<Vec<u64>>) -> Piece needs { std.sys.Fs } {
     let piece = Piece { file: index, events: [], faults: [] }
     try {
         let fd = std.sys.Fs.open(f.path, .Read)?
@@ -176,7 +182,7 @@ priv fn sweep_file(f: hound.logs.LogFile, index: u64, all: hound.pivot.Hunt, wan
             }
             let whole = buf.view_range(0, done)
             let lines: Vec<u64> = [0 for _ in wanted]
-            collect(whole, index, line, open, hunt, wanted, assumed, mut lines, mut piece.events)
+            collect(whole, index, line, open, hunt, wanted, assumed, window, mut lines, mut piece.events)
             let over = flooded(wanted, totals, lines)
             if !over.is_empty() { hunt = hunt.without(over) }
             let first = hound.stamp.read(whole[0..line_end(whole, 0)], assumed)
@@ -224,7 +230,7 @@ priv fn line_end(d: [u8], at: u64) -> u64 { std.bytes.find_byte(d, at, d.len(), 
 /// Adds to `events` every event of `d` that carries a wanted pivot, and to `lines` how many lines
 /// carry each. `line` numbers the first line of
 /// `d`; `open` is the stamp of an event begun before it.
-priv fn collect(d: [u8], file: u64, line: u64, open: Option<hound.stamp.Stamp>, hunt: hound.pivot.Hunt, wanted: [hound.logs.Wanted], assumed: hound.stamp.Context, mut lines: Vec<u64>, mut events: Vec<hound.logs.Caught>) {
+priv fn collect(d: [u8], file: u64, line: u64, open: Option<hound.stamp.Stamp>, hunt: hound.pivot.Hunt, wanted: [hound.logs.Wanted], assumed: hound.stamp.Context, window: hound.stamp.Window, mut lines: Vec<u64>, mut events: Vec<hound.logs.Caught>) {
     let pos: u64 = 0
     let floor: u64 = 0
     let counted: u64 = 0
@@ -246,6 +252,11 @@ priv fn collect(d: [u8], file: u64, line: u64, open: Option<hound.stamp.Stamp>, 
             end = std.num.min(line_end(d, end) + 1, d.len())
         }
 
+        if !window.holds(when) {
+            floor = end
+            pos = end
+            continue
+        }
         let by: Vec<u64> = []
         let on_line: Vec<u64> = []
         let until = line_end(d, here)

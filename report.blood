@@ -49,9 +49,27 @@ priv fn Layout.of(t: hound.trail.Trail, zone: hound.stamp.Zone) -> Layout {
 
 priv fn pad(mut out: std.bytes.Bytes, n: u64) { for _ in 0..n { out.push_byte(' ') } }
 
-/// Log text reaches a terminal here: escape sequences in it must not.
+/// Log text reaches a terminal here: escape sequences in it must not. Colours are dropped whole.
 priv fn push_printable(mut out: std.bytes.Bytes, line: [u8]) {
-    for c in line { out.push_byte(if (c < 32 && c != '\t') || c == 127 { '?' } else { c }) }
+    let i: u64 = 0
+    while i < line.len() {
+        let c = line[i]
+        i += 1
+        if c == 27 && i < line.len() && line[i] == '[' {
+            i += 1
+            while i < line.len() && line[i] >= 0x20 && line[i] < 0x40 { i += 1 }
+            if i < line.len() { i += 1 }
+            continue
+        }
+        out.push_byte(if (c < 32 && c != '\t') || c == 127 { '?' } else { c })
+    }
+}
+
+/// What the program printed, when `line` is Docker's wrapping of it.
+priv fn unwrapped(line: [u8]) -> Option<str> {
+    if !std.bytes.starts_with(line, hound.stamp.DOCKER) { return .None }
+    let message = try { std.json.Cursor.new(line).field("log")?.as_str()? } catch { std.json.Bad { .. } => { return .None } }
+    .Some(message.trim_end())
 }
 
 priv fn push_event(mut out: std.bytes.Bytes, t: hound.trail.Trail, i: u64, zone: hound.stamp.Zone, l: Layout) {
@@ -78,7 +96,7 @@ priv fn push_event(mut out: std.bytes.Bytes, t: hound.trail.Trail, i: u64, zone:
         let start = pos
         let end = std.bytes.next_line(text, mut pos)
         if !first { pad(mut out, indent) }
-        push_printable(mut out, text[start..end])
+        if unwrapped(text[start..end]) is .Some(message) { push_printable(mut out, message) } else { push_printable(mut out, text[start..end]) }
         if first && f.via > 0 { out.push_str("  (via ${t.steps[f.via].label})") }
         out.push_byte('\n')
         first = false
@@ -165,6 +183,7 @@ priv fn push_footer(mut out: std.bytes.Bytes, t: hound.trail.Trail, zone: hound.
     push_names(mut out, "mentioned:     ", t.mentioned)
     push_names(mut out, "ignored keys:  ", t.ignored)
     push_names(mut out, "read as ${zone.show()}: ", assumed)
+    if t.old > 0 { out.push_str("not opened:    ${t.old} files last written before --since\n") }
     if untimed > 0 { out.push_str("no time:       $untimed events, listed last\n") }
 }
 
@@ -208,6 +227,7 @@ priv fn push_footer_json(mut out: std.bytes.Bytes, t: hound.trail.Trail) {
         }
         out.push_str("}\n")
     }
+    if t.old > 0 { out.push_str("{\"type\":\"not_opened\",\"files\":${t.old}}\n") }
     for m in t.mentioned {
         out.push_str("{\"type\":\"mentioned\"")
         push_text(mut out, "pivot", m)

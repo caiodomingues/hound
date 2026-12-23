@@ -1,12 +1,17 @@
 namespace hound.hound_tests
 
+/// 2026-12-23T12:05:00Z
+const NOW: i64 = 1_798_027_500_000_000_000
+
+fn run(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } { hound.run(args, NOW) }
+
 fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all("/logs")?
     std.sys.write_text(path, text)?
 }
 
 fn query(scent: str, hops: u64 = 2, through: Vec<str> = []) -> hound.trail.Query fails { hound.pivot.BadScent, hound.stamp.BadZone } {
-    hound.trail.Query { scent: hound.pivot.of_scent(scent)?, paths: ["/logs"], hops, through: [hound.pivot.of_scent(t)? for t in through], zone: hound.stamp.Zone.parse("Z")? }
+    hound.trail.Query { scent: hound.pivot.of_scent(scent)?, paths: ["/logs"], hops, through: [hound.pivot.of_scent(t)? for t in through], zone: hound.stamp.Zone.parse("Z")?, window: hound.stamp.Window.all() }
 }
 
 fn at(t: hound.trail.Trail) -> str {
@@ -47,18 +52,18 @@ test "zero hops is a search, and says what it left" {
 test "the report and the exit status" {
     provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.MemFs, std.sys.Stdio.Capture } {
         story()?
-        assert hound.run(["track", "req_8f2a", "/logs"]) == 0
+        assert run(["track", "req_8f2a", "/logs"]) == 0
         let out = std.sys.Stdio.Capture.stdout_text()?
         assert out.starts_with("12:04:01.000  nginx.log:1   10.0.0.9")
         assert out.contains("job=991 FAILED: timeout  (via job=991)\n")
         assert out.contains("trail:         req_8f2a -> job=991\n")
         assert out.contains("read as +00:00: worker.log\n")
         std.sys.Stdio.Capture.clear_stdout()
-        assert hound.run(["track", "req_zzzz9", "/logs"]) == 1
+        assert run(["track", "req_zzzz9", "/logs"]) == 1
         assert std.sys.Stdio.Capture.stdout_text()? == ""
-        assert hound.run(["track", "req_8f2a", "/logs", "/missing"]) == 2
+        assert run(["track", "req_8f2a", "/logs", "/missing"]) == 2
         assert std.sys.Stdio.Capture.stderr_text()?.contains("/missing: not found")
-        assert hound.run(["track", "req_8f2a", "/logs", "--zone", "nope"]) == 2
+        assert run(["track", "req_8f2a", "/logs", "--zone", "nope"]) == 2
     }
 }
 
@@ -66,7 +71,7 @@ test "every JSON line is valid, whatever the log holds" {
     provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.MemFs, std.sys.Stdio.Capture } {
         std.sys.Fs.make_dir_all("/logs")?
         std.sys.Fs.write("/logs/a.log", b"2026-12-23 12:00:00 req_8f2a \xff\xfe \"q\" \x1b[31m\n")?
-        assert hound.run(["track", "req_8f2a", "/logs", "--json"]) == 0
+        assert run(["track", "req_8f2a", "/logs", "--json"]) == 0
         let n: u64 = 0
         for line in std.sys.Stdio.Capture.stdout_text()?.lines() {
             let _ = std.json.Cursor.new(line).field("type")?.as_str()?
@@ -80,7 +85,7 @@ test "terminal escapes in a log do not reach the terminal" {
     provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.MemFs, std.sys.Stdio.Capture } {
         std.sys.Fs.make_dir_all("/logs")?
         std.sys.Fs.write("/logs/a.log", b"2026-12-23 12:00:00 req_8f2a \x1b[31m\n")?
-        let _ = hound.run(["track", "req_8f2a", "/logs"])
+        let _ = run(["track", "req_8f2a", "/logs"])
         assert !std.sys.Stdio.Capture.stdout_text()?.contains("\u{1b}")
     }
 }
@@ -242,7 +247,7 @@ test "UTF-16 reads as text in either byte order, whatever the chunk" {
                 std.sys.Fs.make_dir_all("/logs")?
                 std.sys.Fs.write("/logs/a.log", utf16("2026-12-23 12:00:00 ação \u{1f43a} req_8f2a\r\n", big))?
                 let files = hound.logs.find(["/logs"]).files
-                let c = hound.logs.sweep(files, [hound.logs.Wanted { pivot: hound.pivot.of_scent("req_8f2a")?, keep: 9 }], hound.stamp.Zone.parse("Z")?, chunk)
+                let c = hound.logs.sweep(files, [hound.logs.Wanted { pivot: hound.pivot.of_scent("req_8f2a")?, keep: 9 }], hound.stamp.Zone.parse("Z")?, hound.stamp.Window.all(), chunk)
                 assert c.events.len() == 1 && c.faults.is_empty()
                 assert std.bytes.eq(c.events[0].event.text, "2026-12-23 12:00:00 ação \u{1f43a} req_8f2a")
             }
@@ -265,38 +270,79 @@ test "many workers report what one does" (seed: u64) {
         provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.MemFs, std.sys.Stdio.Capture } {
             std.sys.Fs.make_dir_all("/logs")?
             for i in 0..texts.len() { std.sys.Fs.write("/logs/$i.log.gz", gzip(texts[i]))? }
-            let _ = hound.run(["track", "req_0001", "/logs", "--json"])
+            let _ = run(["track", "req_0001", "/logs", "--json"])
             shown.push(std.sys.Stdio.Capture.stdout_text()?)
         }
     }
     provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic, std.sys.MemFs, std.sys.Stdio.Capture } {
         std.sys.Fs.make_dir_all("/logs")?
         for i in 0..texts.len() { std.sys.Fs.write("/logs/$i.log.gz", gzip(texts[i]))? }
-        let _ = hound.run(["track", "req_0001", "/logs", "--json"])
+        let _ = run(["track", "req_0001", "/logs", "--json"])
         for s in shown { assert s == std.sys.Stdio.Capture.stdout_text()? }
+    }
+}
+
+test "a window leaves out lines, counts and whole files" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.MemFs, std.sys.Stdio.Capture } {
+        let text = "2026-12-23 09:00:00 req_8f2a job=991\n2026-12-23 12:04:01 req_8f2a user=7\n"
+        for i in 0..300 { text.push("2026-12-23 09:00:01 user=7 n=x$i\n") }
+        text.push("2026-12-23 12:04:02 user=7 bye\n")
+        put("/logs/a.log", text)?
+        put("/logs/old.log", "2026-12-20 12:00:00 req_8f2a\n")?
+        std.sys.Fs.set_times("/logs/old.log", .Omit, .At { value: std.time.Timestamp { ns: NOW - 86_400_000_000_000 } })?
+        assert run(["track", "req_8f2a", "/logs", "--since", "10m"]) == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        // `user=7` is a hub over the whole file and an ordinary lead inside the window.
+        assert out.contains("trail:         req_8f2a -> user=7\n") && out.contains("user=7 bye")
+        assert !out.contains("job=991") && out.contains("not opened:    1 files")
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run(["track", "req_8f2a", "/logs", "--until", "2026-12-23T09:00", "--hops", "0"]) == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("job=991")
+        assert run(["track", "req_8f2a", "/logs", "--since", "yesterday"]) == 2
+    }
+}
+
+test "a container log reads as the program printed it, a stack trace as one event" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.MemFs, std.sys.Stdio.Capture } {
+        let text = ""
+        for m in ["{\\\"requestId\\\":\\\"req_8f2a\\\"}", "\\u001b[31mTypeError\\u001b[0m in req_8f2a {", "    at a.js:1", "\\tat b.js:2", "}", "next"] {
+            text.push("{\"log\":\"$m\\n\",\"stream\":\"stderr\",\"time\":\"2026-12-23T12:00:00.5Z\"}\n")
+        }
+        put("/logs/a.log", text)?
+        assert run(["track", "req_8f2a", "/logs"]) == 0
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("a.log:1  {\"requestId\":\"req_8f2a\"}\n")
+        assert out.contains("a.log:2  TypeError in req_8f2a {\n                  at a.js:1\n              \tat b.js:2\n              }\n")
+        assert !out.contains("next")
     }
 }
 
 /// The chunk size is an accident of reading: it must never show in the result.
 test "chunk size does not change what is caught" (seed: u64) {
     let random = std.tape.fresh(seed)
-    let parts = ["2026-12-23 12:00:00 a job=991\n", "2026-12-23 12:00:01 b\n", "  at job=991 x\n", "  at y\n", "plain\n", "2026-12-23 12:00:02 job=991 job=991\r\n", "\n"]
+    let parts = ["2026-12-23 12:00:00 a job=991\n", "2026-12-23 12:00:01 b\n", "  at job=991 x\n", "  at y\n", "plain\n", "2026-12-23 12:00:02 job=991 job=991\r\n", "\n",
+        "{\"log\":\"b\\n\",\"time\":\"2026-12-23T12:00:03Z\"}\n", "{\"log\":\"  at job=991\\n\",\"time\":\"2026-12-23T12:00:04Z\"}\n"]
     let text = ""
     for _ in 0..random.pick(20) { text.push(parts[random.pick(parts.len())]) }
-    let chunk = 64 + random.pick(200)
+    let chunk = 64 + random.pick(600)
     provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.MemFs } {
         put("/logs/a.log", text)?
         let z = hound.stamp.Zone.parse("Z")?
         let files = hound.logs.find(["/logs"]).files
         let want = [hound.logs.Wanted { pivot: hound.pivot.of_scent("job=991")?, keep: 1000 }]
         let whole = hound.logs.sweep(files, want, z)
-        let split = hound.logs.sweep(files, want, z, chunk)
+        let split = hound.logs.sweep(files, want, z, hound.stamp.Window.all(), chunk)
         assert whole.lines == split.lines
-        // An event longer than a chunk is split, so only its first line is comparable.
-        for e in whole.events {
-            let same = false
-            for s in split.events { if s.event.line == e.event.line && s.event.when == e.event.when { same = true } }
-            assert same
+        let longest: u64 = 0
+        for e in whole.events { longest = std.num.max(longest, e.event.text.len() + e.event.cut) }
+        // An event that fills a chunk is split by design. The two bytes are its line break.
+        if longest + 2 < chunk {
+            assert whole.events.len() == split.events.len()
+            for i in 0..whole.events.len() {
+                let a = whole.events[i].event
+                let b = split.events[i].event
+                assert a.line == b.line && a.when == b.when && std.bytes.eq(a.text, b.text)
+            }
         }
     }
 }

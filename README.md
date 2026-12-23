@@ -25,6 +25,7 @@ Written in [Blood](https://blood-lang.org) 0.0.19, which is pre-alpha. Runs on W
 hound track job=991 api.log worker.log          # also finds "job_id":991, jobId="991" and job 991
 hound track req_8f2a ./logs --hops 0            # search only, no hops (default: 2)
 hound track req_8f2a ./logs --through user=42   # follow something hound would refuse
+hound track req_8f2a ./logs --since 2h           # or 90m, 3d, 2026-12-23, 2026-12-23T12:04; also --until
 hound track req_8f2a ./logs --zone -03:00       # for times without a zone, and for display
 hound track req_8f2a ./logs --json              # one JSON object per line, times in UTC
 ```
@@ -44,17 +45,23 @@ Exit status: 0 found, 1 nothing found, 2 an input could not be read or an argume
 
 Everything not followed is printed with its reason. Unstamped lines belong to the event above them.
 
+`--since` and `--until` act as if the rest of the log did not exist. Files last written before `--since`
+are not even opened, and an identifier too common over a month may be worth following within an hour.
+
 ## What it reads
 
 Plain text, UTF-16 with a byte order mark (what `>` writes in Windows PowerShell 5.1) and gzip, so rotated `.gz` logs are
 searched with the live one. Times: ISO 8601, access logs, JSON `time`/`ts` fields, and syslog
 (`Dec 23 12:04:01`), whose missing year is taken from the file's modification date.
 
+Docker's `json-file` logs are printed as the program wrote them, and a stack trace that Docker split into
+one record per line is one event again. `--json` keeps the original text.
+
 ## Limits
 
 - Binary files, including `.zst`, `.xz` and archives such as `.tar.gz`, are skipped with a note.
 - Each hop unpacks every `.gz` again. They are unpacked in parallel; `BLOOD_THREADS` caps the workers.
-- A copy that lost its modification date can give syslog lines the wrong year.
+- A copy that lost its modification date can give syslog lines the wrong year, or hide a file from `--since`.
 - A scent that is itself a hub keeps all its lines in memory to sort them: 3.2 million matching lines
   (385 MiB) took 1.4 GB and 7 s.
 - An event shows at most 16 KiB of text.

@@ -8,6 +8,7 @@ pub struct Query {
     /// Followed whenever the trail meets them, whatever the rules say.
     pub through: Vec<hound.pivot.Pivot>
     pub zone: hound.stamp.Zone
+    pub window: hound.stamp.Window
 }
 
 /// More lines than this and a pivot names a place, not a piece of work.
@@ -59,6 +60,8 @@ pub struct Trail {
     /// Identifiers written only as prose (`job 991`), never followed.
     pub mentioned: Vec<str>
     pub faults: Vec<hound.logs.Fault>
+    /// Files not opened because they were last written before the window.
+    pub old: u64
 }
 
 /// A pivot seen but not yet judged. It has no events in the trail and can start no hop.
@@ -80,14 +83,14 @@ priv struct State {
 }
 
 pub fn track(q: hound.trail.Query) -> hound.trail.Trail needs { std.sys.Fs, std.tasks.Tasks } {
-    let logs = hound.logs.find(q.paths)
+    let logs = hound.logs.find(q.paths, q.window)
     let st = new_state(move logs)
     st.seen.insert(q.scent.clone())
     let frontier: Vec<Lead> = [Lead { pivot: q.scent.clone(), parent: .None, parent_pivot: .None, rival_family: "" }]
     for _ in 0..=q.hops {
         if frontier.is_empty() || st.trail.files.is_empty() { break }
         let wanted = [hound.logs.Wanted { pivot: l.pivot.clone(), keep: if trusted(q, l) { std.u64.MAX } else { MAX_LINES } } for l in frontier]
-        let c = hound.logs.sweep(st.trail.files, wanted, q.zone)
+        let c = hound.logs.sweep(st.trail.files, wanted, q.zone, q.window)
         frontier = settle(mut st, q, frontier, move c)
     }
     finish(move st, frontier)
@@ -95,7 +98,7 @@ pub fn track(q: hound.trail.Query) -> hound.trail.Trail needs { std.sys.Fs, std.
 
 priv fn new_state(move logs: hound.logs.Logs) -> State {
     State {
-        trail: Trail { files: logs.files, steps: [], found: [], ignored: [], mentioned: [], faults: logs.faults },
+        trail: Trail { files: logs.files, steps: [], found: [], ignored: [], mentioned: [], faults: logs.faults, old: logs.old },
         seen: Set.new(), placed: Set.new(), mentions: [],
     }
 }
