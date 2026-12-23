@@ -191,11 +191,12 @@ priv fn epoch(v: f64) -> Option<i64> {
 /// How a line of a Docker `json-file` log opens; the message follows, as a JSON string.
 pub const DOCKER: str = "{\"log\":\""
 
-/// The message is indented, closes a bracket opened above, or is blank.
+/// The message is indented, closes a bracket opened above, is blank, or is the cause that a Java
+/// stack trace gives unindented.
 priv fn continues(message: [u8]) -> bool {
     if message.is_empty() { return false }
     let c = message[0]
-    c == ' ' || c == '}' || c == ']' || c == ')' || std.bytes.starts_with(message, "\\t") || std.bytes.starts_with(message, "\\n")
+    c == ' ' || c == '}' || c == ']' || c == ')' || std.bytes.starts_with(message, "\\t") || std.bytes.starts_with(message, "\\n") || std.bytes.starts_with(message, "Caused by: ")
 }
 
 priv fn in_json(line: [u8], assumed: hound.stamp.Context) -> Option<hound.stamp.Stamp> {

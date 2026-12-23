@@ -305,14 +305,14 @@ test "a window leaves out lines, counts and whole files" {
 test "a container log reads as the program printed it, a stack trace as one event" {
     provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.MemFs, std.sys.Stdio.Capture } {
         let text = ""
-        for m in ["{\\\"requestId\\\":\\\"req_8f2a\\\"}", "\\u001b[31mTypeError\\u001b[0m in req_8f2a {", "    at a.js:1", "\\tat b.js:2", "}", "next"] {
+        for m in ["{\\\"requestId\\\":\\\"req_8f2a\\\"}", "\\u001b[31mTypeError\\u001b[0m in req_8f2a {", "    at a.js:1", "\\tat b.js:2", "}", "Caused by: Refused", "next"] {
             text.push("{\"log\":\"$m\\n\",\"stream\":\"stderr\",\"time\":\"2026-12-23T12:00:00.5Z\"}\n")
         }
         put("/logs/a.log", text)?
         assert run(["track", "req_8f2a", "/logs"]) == 0
         let out = std.sys.Stdio.Capture.stdout_text()?
         assert out.contains("a.log:1  {\"requestId\":\"req_8f2a\"}\n")
-        assert out.contains("a.log:2  TypeError in req_8f2a {\n                  at a.js:1\n              \tat b.js:2\n              }\n")
+        assert out.contains("a.log:2  TypeError in req_8f2a {\n                  at a.js:1\n              \tat b.js:2\n              }\n              Caused by: Refused\n")
         assert !out.contains("next")
     }
 }
