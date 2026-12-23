@@ -1,0 +1,70 @@
+ts=2026-12-23T00:07:14.700Z level=info parcel=c17c6279-23c6-412f-8826-867323a7711a status=accepted
+ts=2026-12-23T00:07:15.700Z level=info parcel=c17c6279-23c6-412f-8826-867323a7711a invoice=inv_43622391 status=weighed
+ts=2026-12-23T00:14:26.700Z level=info parcel=6f25e2a2-5a92-4187-99c7-8df48f4ff31e status=accepted
+ts=2026-12-23T00:14:27.700Z level=info parcel=6f25e2a2-5a92-4187-99c7-8df48f4ff31e invoice=inv_95956173 status=weighed
+ts=2026-12-23T00:50:26.700Z level=info parcel=8a5006c1-ec18-4efb-9080-e66e552f233a status=accepted
+ts=2026-12-23T00:50:27.700Z level=info parcel=8a5006c1-ec18-4efb-9080-e66e552f233a invoice=inv_90958204 status=weighed
+ts=2026-12-23T01:04:50.700Z level=info parcel=215663ab-c1f2-44b8-adc0-da7a16febaa0 status=accepted
+ts=2026-12-23T01:04:51.700Z level=info parcel=215663ab-c1f2-44b8-adc0-da7a16febaa0 invoice=inv_15186383 status=weighed
+ts=2026-12-23T01:19:14.700Z level=info parcel=eabca8d0-b341-4acd-bf0a-c0f1a425799a status=accepted
+ts=2026-12-23T01:19:15.700Z level=info parcel=eabca8d0-b341-4acd-bf0a-c0f1a425799a invoice=inv_57965060 status=weighed
+ts=2026-12-23T02:38:26.700Z level=info parcel=57a1cb71-2975-4279-986d-bf1128805c5d status=accepted
+ts=2026-12-23T02:38:27.700Z level=info parcel=57a1cb71-2975-4279-986d-bf1128805c5d invoice=inv_25732041 status=weighed
+ts=2026-12-23T03:14:26.700Z level=info parcel=14aa451c-a69c-4b85-9432-f8db6a174c1c status=accepted
+ts=2026-12-23T03:14:27.700Z level=info parcel=14aa451c-a69c-4b85-9432-f8db6a174c1c invoice=inv_35811349 status=weighed
+ts=2026-12-23T03:50:26.700Z level=info parcel=66dd7794-03c5-4c71-bca0-55362169df82 status=accepted
+ts=2026-12-23T03:50:27.700Z level=info parcel=66dd7794-03c5-4c71-bca0-55362169df82 invoice=inv_66033898 status=weighed
+ts=2026-12-23T04:26:26.700Z level=info parcel=ae55cdff-34ab-48fd-8a68-e88e0ad40415 status=accepted
+ts=2026-12-23T04:26:27.700Z level=info parcel=ae55cdff-34ab-48fd-8a68-e88e0ad40415 invoice=inv_52240094 status=weighed
+ts=2026-12-23T04:33:38.700Z level=info parcel=89b5b368-df14-4612-9f58-d5b56f790959 status=accepted
+ts=2026-12-23T04:33:39.700Z level=info parcel=89b5b368-df14-4612-9f58-d5b56f790959 invoice=inv_60409349 status=weighed
+ts=2026-12-23T05:16:50.700Z level=info parcel=7f6b8793-b318-4d4c-9db2-b4527aa56a18 status=accepted
+ts=2026-12-23T05:16:51.700Z level=info parcel=7f6b8793-b318-4d4c-9db2-b4527aa56a18 invoice=inv_50520750 status=weighed
+ts=2026-12-23T05:24:02.700Z level=info parcel=bff773ce-32b2-4492-95ac-e7a1ceca2ee3 status=accepted
+ts=2026-12-23T05:24:03.700Z level=info parcel=bff773ce-32b2-4492-95ac-e7a1ceca2ee3 invoice=inv_61648579 status=weighed
+ts=2026-12-23T06:14:26.700Z level=info parcel=e345ac72-eac3-4204-ade7-cef37ed2ec2f status=accepted
+ts=2026-12-23T06:14:27.700Z level=info parcel=e345ac72-eac3-4204-ade7-cef37ed2ec2f invoice=inv_76899603 status=weighed
+ts=2026-12-23T06:28:50.700Z level=info parcel=b4d4dfcc-b7d7-49cc-8b5c-a436953c178e status=accepted
+ts=2026-12-23T06:28:51.700Z level=info parcel=b4d4dfcc-b7d7-49cc-8b5c-a436953c178e invoice=inv_18906571 status=weighed
+ts=2026-12-23T07:26:26.700Z level=info parcel=3d2bf042-2098-48d1-af7e-85eca417956f status=accepted
+ts=2026-12-23T07:26:27.700Z level=info parcel=3d2bf042-2098-48d1-af7e-85eca417956f invoice=inv_54832029 status=weighed
+ts=2026-12-23T07:40:50.700Z level=info parcel=c734bb05-788c-41f6-99fa-a06e0c0a5967 status=accepted
+ts=2026-12-23T07:40:51.700Z level=info parcel=c734bb05-788c-41f6-99fa-a06e0c0a5967 invoice=inv_14357440 status=weighed
+ts=2026-12-23T08:31:14.700Z level=info parcel=e27ac8e9-d1c3-41bc-86be-643217ee0eb0 status=accepted
+ts=2026-12-23T08:31:15.700Z level=info parcel=e27ac8e9-d1c3-41bc-86be-643217ee0eb0 invoice=inv_77432712 status=weighed
+ts=2026-12-23T08:45:38.700Z level=info parcel=725c2675-ca95-41e4-87dc-02b1f45da406 status=accepted
+ts=2026-12-23T08:45:39.700Z level=info parcel=725c2675-ca95-41e4-87dc-02b1f45da406 invoice=inv_65971411 status=weighed
+ts=2026-12-23T09:07:14.700Z level=info parcel=b080e003-5e7f-403c-8b13-47f601d6d903 status=accepted
+ts=2026-12-23T09:07:15.700Z level=info parcel=b080e003-5e7f-403c-8b13-47f601d6d903 invoice=inv_91181356 status=weighed
+ts=2026-12-23T11:45:38.700Z level=info parcel=a08c3a00-85e7-4250-92f0-78b822696227 status=accepted
+ts=2026-12-23T11:45:39.700Z level=info parcel=a08c3a00-85e7-4250-92f0-78b822696227 invoice=inv_24133985 status=weighed
+ts=2026-12-23T12:04:04.000Z level=info parcel=5d0c7be2-41a9-4f36-9e1b-8a27c3f0d964 status=accepted
+ts=2026-12-23T12:04:05.000Z level=info parcel=5d0c7be2-41a9-4f36-9e1b-8a27c3f0d964 invoice=inv_20771936 status=weighed
+ts=2026-12-23T13:12:02.700Z level=info parcel=cbab5b51-385c-4fdc-bad3-116b63b8a897 status=accepted
+ts=2026-12-23T13:12:03.700Z level=info parcel=cbab5b51-385c-4fdc-bad3-116b63b8a897 invoice=inv_37416482 status=weighed
+ts=2026-12-23T14:09:38.700Z level=info parcel=e4bacd78-74ab-49fc-8930-d17952ab793f status=accepted
+ts=2026-12-23T14:09:39.700Z level=info parcel=e4bacd78-74ab-49fc-8930-d17952ab793f invoice=inv_13869378 status=weighed
+ts=2026-12-23T15:07:14.700Z level=info parcel=b6088c97-3380-4cfc-89fe-60368a83efc8 status=accepted
+ts=2026-12-23T15:07:15.700Z level=info parcel=b6088c97-3380-4cfc-89fe-60368a83efc8 invoice=inv_69295195 status=weighed
+ts=2026-12-23T16:55:14.700Z level=info parcel=3fe65f90-f631-481e-bf40-1e04b9f94ec6 status=accepted
+ts=2026-12-23T16:55:15.700Z level=info parcel=3fe65f90-f631-481e-bf40-1e04b9f94ec6 invoice=inv_69216203 status=weighed
+ts=2026-12-23T17:52:50.700Z level=info parcel=d70da545-8391-47a6-a977-4b71de6d2d7e status=accepted
+ts=2026-12-23T17:52:51.700Z level=info parcel=d70da545-8391-47a6-a977-4b71de6d2d7e invoice=inv_29886757 status=weighed
+ts=2026-12-23T18:43:14.700Z level=info parcel=afd4fc7b-ef20-4346-832f-b3088d56206d status=accepted
+ts=2026-12-23T18:43:15.700Z level=info parcel=afd4fc7b-ef20-4346-832f-b3088d56206d invoice=inv_63024762 status=weighed
+ts=2026-12-23T19:12:02.700Z level=info parcel=272eaa36-e642-465c-9e38-6aebea96abe6 status=accepted
+ts=2026-12-23T19:12:03.700Z level=info parcel=272eaa36-e642-465c-9e38-6aebea96abe6 invoice=inv_11220324 status=weighed
+ts=2026-12-23T19:40:50.700Z level=info parcel=47595b01-6c83-4975-afa2-ce128c833848 status=accepted
+ts=2026-12-23T19:40:51.700Z level=info parcel=47595b01-6c83-4975-afa2-ce128c833848 invoice=inv_33331542 status=weighed
+ts=2026-12-23T20:24:02.700Z level=info parcel=9251ad08-3fcb-44fa-bc39-e1b3bb1d8677 status=accepted
+ts=2026-12-23T20:24:03.700Z level=info parcel=9251ad08-3fcb-44fa-bc39-e1b3bb1d8677 invoice=inv_46839096 status=weighed
+ts=2026-12-23T20:38:26.700Z level=info parcel=40b000a4-4598-444b-b0bd-7405650dd400 status=accepted
+ts=2026-12-23T20:38:27.700Z level=info parcel=40b000a4-4598-444b-b0bd-7405650dd400 invoice=inv_57803406 status=weighed
+ts=2026-12-23T21:28:50.700Z level=info parcel=0f52361d-82f1-440d-8e5c-6dd2ddda17a3 status=accepted
+ts=2026-12-23T21:28:51.700Z level=info parcel=0f52361d-82f1-440d-8e5c-6dd2ddda17a3 invoice=inv_27979290 status=weighed
+ts=2026-12-23T21:43:14.700Z level=info parcel=40fe6898-b56b-4357-b34d-c8b053f3c158 status=accepted
+ts=2026-12-23T21:43:15.700Z level=info parcel=40fe6898-b56b-4357-b34d-c8b053f3c158 invoice=inv_79449084 status=weighed
+ts=2026-12-23T22:19:14.700Z level=info parcel=5cafa108-832c-4b79-a0c8-e5a0d560e64c status=accepted
+ts=2026-12-23T22:19:15.700Z level=info parcel=5cafa108-832c-4b79-a0c8-e5a0d560e64c invoice=inv_95438760 status=weighed
+ts=2026-12-23T22:55:14.700Z level=info parcel=5b8c4949-1068-41d3-a33d-9c54f30459cc status=accepted
+ts=2026-12-23T22:55:15.700Z level=info parcel=5b8c4949-1068-41d3-a33d-9c54f30459cc invoice=inv_13514715 status=weighed

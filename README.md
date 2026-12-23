@@ -99,6 +99,19 @@ python3 scripts/make_logs.py /tmp/shop --requests 800000     # takes a few minut
 python3 scripts/bench.py dist/hound /tmp/shop
 ```
 
+`make_logs.py` also makes other shapes (`many-files`, `long-lines`, `dense`, `stack-traces`, `deep`) at four
+scales, from 1 MB to 1 GB. `bench.py` makes the ones it is asked for in `~/.cache/hound-bench`, checks that
+hound finds the whole trail, and can time two builds of hound against each other. `--help` lists the rest:
+
+```
+python3 scripts/make_logs.py /tmp/deep --shape deep --scale medium
+python3 scripts/bench.py dist/hound --shape shop dense --scale small medium --markdown
+python3 scripts/bench.py dist/hound --scale large --task trail --baseline old/hound
+```
+
+[`examples/deep`](examples/deep) is a small one to try: its trail is seven hops long, so the default of two
+stops at the job and names what is `past --hops`. Add `--hops 7` to follow the parcel.
+
 ## Limits
 
 - Binary files, including `.zst`, `.xz` and archives such as `.tar.gz`, are skipped with a note.

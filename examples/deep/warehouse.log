@@ -1,0 +1,70 @@
+ts=2026-12-23T00:07:12.900Z level=info pick=pck_1846d424 status=reserved
+ts=2026-12-23T00:07:13.900Z level=info pick=pck_1846d424 shipment=shp_9e4d6e3c status=packed
+ts=2026-12-23T00:14:24.900Z level=info pick=pck_50f24455 status=reserved
+ts=2026-12-23T00:14:25.900Z level=info pick=pck_50f24455 shipment=shp_9c6316b9 status=packed
+ts=2026-12-23T00:50:24.900Z level=info pick=pck_3405095c status=reserved
+ts=2026-12-23T00:50:25.900Z level=info pick=pck_3405095c shipment=shp_f6be1f72 status=packed
+ts=2026-12-23T01:04:48.900Z level=info pick=pck_e07405eb status=reserved
+ts=2026-12-23T01:04:49.900Z level=info pick=pck_e07405eb shipment=shp_2648ee38 status=packed
+ts=2026-12-23T01:19:12.900Z level=info pick=pck_fb82860d status=reserved
+ts=2026-12-23T01:19:13.900Z level=info pick=pck_fb82860d shipment=shp_cb175a5a status=packed
+ts=2026-12-23T02:38:24.900Z level=info pick=pck_878b9f6b status=reserved
+ts=2026-12-23T02:38:25.900Z level=info pick=pck_878b9f6b shipment=shp_402d0baf status=packed
+ts=2026-12-23T03:14:24.900Z level=info pick=pck_0063e42f status=reserved
+ts=2026-12-23T03:14:25.900Z level=info pick=pck_0063e42f shipment=shp_98363189 status=packed
+ts=2026-12-23T03:50:24.900Z level=info pick=pck_f3158c0c status=reserved
+ts=2026-12-23T03:50:25.900Z level=info pick=pck_f3158c0c shipment=shp_adb328cb status=packed
+ts=2026-12-23T04:26:24.900Z level=info pick=pck_4279b14d status=reserved
+ts=2026-12-23T04:26:25.900Z level=info pick=pck_4279b14d shipment=shp_8ef066d4 status=packed
+ts=2026-12-23T04:33:36.900Z level=info pick=pck_2da44da1 status=reserved
+ts=2026-12-23T04:33:37.900Z level=info pick=pck_2da44da1 shipment=shp_35354579 status=packed
+ts=2026-12-23T05:16:48.900Z level=info pick=pck_6d316b4a status=reserved
+ts=2026-12-23T05:16:49.900Z level=info pick=pck_6d316b4a shipment=shp_09aedbd0 status=packed
+ts=2026-12-23T05:24:00.900Z level=info pick=pck_38974df5 status=reserved
+ts=2026-12-23T05:24:01.900Z level=info pick=pck_38974df5 shipment=shp_0fa7ee05 status=packed
+ts=2026-12-23T06:14:24.900Z level=info pick=pck_528cc241 status=reserved
+ts=2026-12-23T06:14:25.900Z level=info pick=pck_528cc241 shipment=shp_d5627386 status=packed
+ts=2026-12-23T06:28:48.900Z level=info pick=pck_ce9b2e70 status=reserved
+ts=2026-12-23T06:28:49.900Z level=info pick=pck_ce9b2e70 shipment=shp_786e30ef status=packed
+ts=2026-12-23T07:26:24.900Z level=info pick=pck_497e9f1a status=reserved
+ts=2026-12-23T07:26:25.900Z level=info pick=pck_497e9f1a shipment=shp_babd4745 status=packed
+ts=2026-12-23T07:40:48.900Z level=info pick=pck_26c00984 status=reserved
+ts=2026-12-23T07:40:49.900Z level=info pick=pck_26c00984 shipment=shp_052daad3 status=packed
+ts=2026-12-23T08:31:12.900Z level=info pick=pck_e38690e7 status=reserved
+ts=2026-12-23T08:31:13.900Z level=info pick=pck_e38690e7 shipment=shp_a09f1aed status=packed
+ts=2026-12-23T08:45:36.900Z level=info pick=pck_6e5bac20 status=reserved
+ts=2026-12-23T08:45:37.900Z level=info pick=pck_6e5bac20 shipment=shp_afb918c8 status=packed
+ts=2026-12-23T09:07:12.900Z level=info pick=pck_064f768d status=reserved
+ts=2026-12-23T09:07:13.900Z level=info pick=pck_064f768d shipment=shp_eecb325b status=packed
+ts=2026-12-23T11:45:36.900Z level=info pick=pck_35d4cd35 status=reserved
+ts=2026-12-23T11:45:37.900Z level=info pick=pck_35d4cd35 shipment=shp_88083ebc status=packed
+ts=2026-12-23T12:04:02.200Z level=info pick=pck_61d0e8b3 status=reserved
+ts=2026-12-23T12:04:03.200Z level=info pick=pck_61d0e8b3 shipment=shp_30c7f2a9 status=packed
+ts=2026-12-23T13:12:00.900Z level=info pick=pck_3239d04b status=reserved
+ts=2026-12-23T13:12:01.900Z level=info pick=pck_3239d04b shipment=shp_707421d4 status=packed
+ts=2026-12-23T14:09:36.900Z level=info pick=pck_533c9a31 status=reserved
+ts=2026-12-23T14:09:37.900Z level=info pick=pck_533c9a31 shipment=shp_4168705a status=packed
+ts=2026-12-23T15:07:12.900Z level=info pick=pck_4bf0ae53 status=reserved
+ts=2026-12-23T15:07:13.900Z level=info pick=pck_4bf0ae53 shipment=shp_c707e77b status=packed
+ts=2026-12-23T16:55:12.900Z level=info pick=pck_57d9af8d status=reserved
+ts=2026-12-23T16:55:13.900Z level=info pick=pck_57d9af8d shipment=shp_dceb2013 status=packed
+ts=2026-12-23T17:52:48.900Z level=info pick=pck_bb80d98d status=reserved
+ts=2026-12-23T17:52:49.900Z level=info pick=pck_bb80d98d shipment=shp_b3191702 status=packed
+ts=2026-12-23T18:43:12.900Z level=info pick=pck_09ce15a8 status=reserved
+ts=2026-12-23T18:43:13.900Z level=info pick=pck_09ce15a8 shipment=shp_74b7061c status=packed
+ts=2026-12-23T19:12:00.900Z level=info pick=pck_54a6087c status=reserved
+ts=2026-12-23T19:12:01.900Z level=info pick=pck_54a6087c shipment=shp_d8a1a546 status=packed
+ts=2026-12-23T19:40:48.900Z level=info pick=pck_f3254f2d status=reserved
+ts=2026-12-23T19:40:49.900Z level=info pick=pck_f3254f2d shipment=shp_d48457df status=packed
+ts=2026-12-23T20:24:00.900Z level=info pick=pck_e44a01f6 status=reserved
+ts=2026-12-23T20:24:01.900Z level=info pick=pck_e44a01f6 shipment=shp_3df8eeef status=packed
+ts=2026-12-23T20:38:24.900Z level=info pick=pck_6fed6cc5 status=reserved
+ts=2026-12-23T20:38:25.900Z level=info pick=pck_6fed6cc5 shipment=shp_e1bccfb2 status=packed
+ts=2026-12-23T21:28:48.900Z level=info pick=pck_29b49664 status=reserved
+ts=2026-12-23T21:28:49.900Z level=info pick=pck_29b49664 shipment=shp_201910c6 status=packed
+ts=2026-12-23T21:43:12.900Z level=info pick=pck_c846bf90 status=reserved
+ts=2026-12-23T21:43:13.900Z level=info pick=pck_c846bf90 shipment=shp_425de95f status=packed
+ts=2026-12-23T22:19:12.900Z level=info pick=pck_fcbc3229 status=reserved
+ts=2026-12-23T22:19:13.900Z level=info pick=pck_fcbc3229 shipment=shp_d7604342 status=packed
+ts=2026-12-23T22:55:12.900Z level=info pick=pck_18a77594 status=reserved
+ts=2026-12-23T22:55:13.900Z level=info pick=pck_18a77594 shipment=shp_1f94e3c8 status=packed
