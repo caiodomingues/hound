@@ -4,20 +4,38 @@ Follows an identifier through log files and prints one timeline. When a line tha
 identifier also carries another one, hound follows that one too.
 
 ```
-$ hound track req_8f2a ./logs
-12:04:01.000  nginx.log:1   10.0.0.9 - - [23/Dec/2026:12:04:01 +0000] "POST /checkout" 200 req=req_8f2a
-12:04:01.340  worker.log:1  2026-12-23 12:04:01,340 job=991 created by req_8f2a
-12:04:02.500  api.json:1    {"time":"2026-12-23T12:04:02.5Z","job_id":991,"msg":"retry"}  (via job=991)
-12:04:03.902  worker.log:3  2026-12-23 12:04:03,902 job=991 FAILED: timeout  (via job=991)
-                  at Worker.run
+$ hound track req_7f3a9c21 examples/shop
+12:04:01.000  nginx.log:152    203.0.113.190 - - [23/Dec/2026:12:04:01 +0000] "POST /checkout HTTP/1.1" 202 4134 req=req_7f3a9c21
+12:04:01.012  api.log:152      {"level":"info","msg":"request","requestId":"req_7f3a9c21","method":"POST","path":"/checkout","statusCode":202,"durationMs":34,"userId":1017,"orderId":"ord_58213377"}
+12:04:01.340  worker.log:61    2026-12-23 12:04:01,340 INFO  job=99127640 started for order=ord_58213377  (via ord_58213377)
+12:04:01.410  payments.log:31  ts=2026-12-23T12:04:01.410Z level=info payment=pay_4c1e77ab02 order=ord_58213377 amount=129.00 status=pending  (via ord_58213377)
+12:04:31.420  payments.log:32  ts=2026-12-23T12:04:31.420Z level=error payment=pay_4c1e77ab02 msg="gateway did not answer" status=timeout  (via pay_4c1e77ab02)
+12:04:31.430  worker.log:62    2026-12-23 12:04:31,430 ERROR job=99127640 failed: PaymentTimeout  (via job=99127640)
+                  at Gateway.capture (gateway.js:88:13)
+                  at Checkout.run (checkout.js:41:7)
+12:04:31.500  api.log:153      OrderAbandoned: ord_58213377 was not paid  (via ord_58213377)
+                  at Orders.expire (orders.js:120:11)
+                  at Timer.tick (timer.js:9:3)
 
-trail:         req_8f2a -> job=991
-ignored keys:  ip, msg
+trail:         req_7f3a9c21 -> ord_58213377 -> pay_4c1e77ab02
+               req_7f3a9c21 -> ord_58213377 -> job=99127640
+not followed:  user=1017 (shared with 12 other req; 13 lines)
+mentioned:     orders_js=120
+ignored keys:  amount, duration_ms, ip, level, log, method, msg, status, status_code, stream
 read as +00:00: worker.log
 ```
 
+The request led to an order, the order to a payment and a job, and the job's failure turned up in a file
+that never mentions the request. The logs in [`examples/shop`](examples/shop) are made up, so you can run
+this yourself.
+
 Written in [Blood](https://blood-lang.org) 0.0.19, which is pre-alpha. Runs on Windows and Linux x86-64
 (a CPU with AVX2).
+
+## Download
+
+[Releases](https://github.com/caiodomingues/hound/releases) have a binary for each. The Linux one needs
+glibc 2.34 or newer (Ubuntu 22.04, Debian 12). The Windows one is not signed, so SmartScreen may warn.
 
 ## Use
 
@@ -56,6 +74,30 @@ searched with the live one. Times: ISO 8601, access logs, JSON `time`/`ts` field
 
 Docker's `json-file` logs are printed as the program wrote them, and a stack trace that Docker split into
 one record per line is one event again. `--json` keeps the original text.
+
+## Benchmarks
+
+306 MB of made-up logs in four files, plus the day before in 34 MB of `.gz`:
+
+| Task | hound | ripgrep 13.0.0 | GNU grep 3.7 |
+| --- | --- | --- | --- |
+| Find one id, plain files | 0.06 s (`--hops 0`) | **0.03 s** | 0.20 s |
+| Whole trail, plain files | 0.29 s | **0.08 s** | 0.66 s |
+| Whole trail, plain and `.gz` | **1.12 s** | 2.08 s (`-z`) | |
+| Same, `--since 2026-12-23` | 0.27 s | | |
+
+For the whole trail, `rg` and `grep` were given all four ids and searched once. hound was given the first
+one, found the others in one pass per hop, and sorted the lines by time. If you already know every id and
+the files are plain, `rg` is faster. `--since` left the `.gz` files closed.
+
+Best of 10 runs with the files in the page cache, on a Ryzen 7 5700X3D under WSL 2 with 4 CPUs. The
+machine was in use: the `.gz` row varied by about half between sessions, with hound ahead in both. To
+repeat it on Linux:
+
+```
+python3 scripts/make_logs.py /tmp/shop --requests 800000     # takes a few minutes
+python3 scripts/bench.py dist/hound /tmp/shop
+```
 
 ## Limits
 
