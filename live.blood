@@ -1,0 +1,479 @@
+/// Goes on with a trail while its logs are being written.
+namespace hound.live
+
+/// How much of the end of each file to search for an identifier when it first shows up: the line that
+/// ties it to the trail may be written after others that carry it.
+pub const RECENT: u64 = 1_048_576
+/// The same for all files together.
+priv const RECENT_ALL: u64 = 67_108_864
+/// Most identifiers to look for in new lines.
+priv const MAX_WATCHED: u64 = 1024
+priv const TURN_NS: u64 = 250_000_000
+/// How often to look for new files.
+priv const WALK_NS: u64 = 2_000_000_000
+
+/// A pivot looked for in new lines. Its fate is `Followed` or `Wide`.
+priv struct Watched {
+    /// Index into `State.steps`.
+    step: u64
+    lines: u64
+    rivals: Set<hound.pivot.Pivot>
+}
+
+@derive(Copy)
+priv struct Met { step: u64, depth: u64 }
+
+pub struct Live {
+    priv query: hound.trail.Query
+    /// Never shrinks, and `Event.file` counts in it. A renamed file keeps its place.
+    pub files: Vec<hound.logs.LogFile>
+    pub state: hound.trail.State
+    /// The step of each pivot met, and how far it was from the scent when it was last judged.
+    priv met: Map<hound.pivot.Pivot, Met>
+    priv tails: Vec<hound.tail.Tail>
+    priv watched: Vec<Watched>
+    /// Looks for `watched`, in that order.
+    priv hunt: hound.pivot.Hunt
+    /// Bytes kept of each file.
+    priv keep: u64
+    priv told: Set<str>
+}
+
+/// What one turn brought.
+pub struct Batch {
+    /// By time.
+    pub found: Vec<hound.trail.Found>
+    /// Steps that are new or have a new fate.
+    pub steps: Vec<u64>
+    pub mentioned: Vec<str>
+    pub ignored: Vec<str>
+    pub faults: Vec<hound.logs.Fault>
+    /// There is more to read already.
+    pub backlog: bool
+}
+
+/// An event in the text of a tail.
+priv struct Sight { tail: u64, caught: hound.logs.Caught }
+
+/// Takes over where `t` ended.
+pub fn Live.new(move q: hound.trail.Query, move t: hound.trail.Trail) -> hound.live.Live needs { std.sys.Fs } {
+    let files: Vec<hound.logs.LogFile> = [f.clone() for f in t.files]
+    let keep = std.num.min(RECENT, RECENT_ALL / std.num.max(1, files.len()))
+    let tails: Vec<hound.tail.Tail> = []
+    for i in 0..files.len() {
+        // The same file by another name would show every line twice.
+        if place_of(tails, files[i].id).is_none() { tails.push(hound.tail.Tail.resumed(files[i], i, keep, q.zone)) }
+    }
+    for f in t.old {
+        if place_of(tails, f.id).is_some() { continue }
+        tails.push(hound.tail.Tail.asleep(f, files.len()))
+        files.push(f.clone())
+    }
+    let by_file: Vec<Option<u64>> = [.None for _ in files]
+    for i in 0..tails.len() { by_file[tails[i].file] = .Some(i) }
+    for f in t.found {
+        let .Some(i) = by_file[f.event.file] else { continue }
+        if f.event.line > tails[i].above { tails[i].shown.insert(f.event.line, f.via) }
+    }
+
+    let st = hound.trail.State.new()
+    let told: Set<str> = Set.new()
+    for s in t.steps {
+        st.seen.insert(s.pivot.clone())
+        st.steps.push(s.clone())
+    }
+    // Without any file the scent was never judged.
+    if st.steps[0].fate is .HopLimit { st.steps[0].fate = .Followed { lines: 0 } }
+    for k in t.ignored { st.ignored.push(k.clone()) }
+    for m in t.mentioned { let _ = told.insert(m.clone()) }
+    let l = Live { query: q, files, state: st, met: Map.new(), tails, watched: [], hunt: hound.pivot.Hunt.new([]), keep, told }
+    for i in 0..l.state.steps.len() {
+        l.met.insert(l.state.steps[i].pivot.clone(), Met { step: i, depth: depth(l.state.steps, i) })
+        if is_alive(l.state.steps[i].fate) { l.watched.push(Watched { step: i, lines: lines_of(l.state.steps[i].fate), rivals: Set.new() }) }
+    }
+    l.aim()
+    for f in t.found {
+        let pos: u64 = 0
+        let on: Set<u64> = Set.new()
+        while l.hunt.next(f.event.text, mut pos) is .Some(hit) { for p in hit.pivots { let _ = on.insert(p) } }
+        for p in on.items_view() { l.count_rivals(p, f.event.text) }
+    }
+    l
+}
+
+priv fn is_alive(f: hound.trail.Fate) -> bool { f is .Followed { .. } || f is .Wide { .. } }
+
+priv fn lines_of(f: hound.trail.Fate) -> u64 {
+    match f { .Followed { lines } => lines, .Wide { lines } => lines, .Shared { lines, .. } => lines, _ => 0 }
+}
+
+priv fn place_of(tails: [hound.tail.Tail], id: Option<std.sys.FileId>) -> Option<u64> {
+    if id.is_none() { return .None }
+    for i in 0..tails.len() { if tails[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// How many files are being read.
+pub fn Live.width(l: hound.live.Live) -> u64 {
+    let n: u64 = 0
+    for t in l.tails { if t.state is .Awake || t.state is .Asleep { n += 1 } }
+    n
+}
+
+priv fn Live.aim(mut l: Live) { l.hunt = hound.pivot.Hunt.new([l.state.steps[w.step].pivot.clone() for w in l.watched]) }
+
+priv fn Live.count_rivals(mut l: Live, watched: u64, text: [u8]) {
+    let s = l.state.steps[l.watched[watched].step]
+    if s.rival_family.is_empty() || hound.trail.trusted(l.query, s.pivot) { return }
+    hound.trail.add_rivals(text, s.rival_family, parent_pivot(l.state.steps, s), mut l.watched[watched].rivals)
+}
+
+priv fn parent_pivot(steps: [hound.trail.Step], s: hound.trail.Step) -> Option<hound.pivot.Pivot> {
+    if s.parent is .Some(p) { .Some(steps[p].pivot.clone()) } else { .None }
+}
+
+/// How many identifiers away from the scent.
+priv fn depth(steps: [hound.trail.Step], step: u64) -> u64 {
+    let n: u64 = 0
+    let at = steps[step].parent
+    while at is .Some(p) {
+        n += 1
+        at = steps[p].parent
+    }
+    n
+}
+
+/// Reads what was added to the files and follows the trail through it. `walk` also looks for new files.
+/// `now` is the time of day.
+pub fn Live.turn(mut l: hound.live.Live, walk: bool, now: i64) -> hound.live.Batch needs { std.sys.Fs } {
+    let b = Batch { found: [], steps: [], mentioned: [], ignored: [], faults: [], backlog: false }
+    if walk { l.look_around(mut b) }
+    let quiet: Vec<bool> = []
+    if l.pull(mut quiet, mut b, now) {
+        l.look_around(mut b)
+        let _ = l.pull(mut quiet, mut b, now)
+    }
+    let ends: Vec<u64> = []
+    for i in 0..l.tails.len() {
+        let c = l.tails[i].context(l.query.zone)
+        ends.push(l.tails[i].ready(quiet[i], c))
+    }
+    let steps = l.state.steps.len()
+    let ignored = l.state.ignored.len()
+    let sights = l.search_new(ends)
+    l.judge_watched(mut b)
+    let next = l.show(sights, mut b)
+    l.show_rest(ends, mut b, mut next)
+    while !next.is_empty() { next = l.follow(next, ends, mut b) }
+    for i in 0..l.tails.len() {
+        if ends[i] == l.tails[i].given { continue }
+        let c = l.tails[i].context(l.query.zone)
+        l.tails[i].give(ends[i], l.keep, c)
+    }
+    for i in steps..l.state.steps.len() { b.steps.push(i) }
+    b.steps.sort()
+    b.steps.dedup()
+    for i in ignored..l.state.ignored.len() { b.ignored.push(l.state.ignored[i].clone()) }
+    for p in l.state.mentions {
+        let label = p.show()
+        if !l.state.seen.contains(p) && l.told.insert(label.clone()) { b.mentioned.push(label) }
+    }
+    l.state.mentions = []
+    b.found.sort_by { x, y => hound.trail.order(x.event, y.event) }
+    b
+}
+
+/// Reads every tail, and clears `quiet` for those that got more. True when a path is no longer the file
+/// it was.
+priv fn Live.pull(mut l: Live, mut quiet: Vec<bool>, mut b: Batch, now: i64) -> bool needs { std.sys.Fs } {
+    let moved = false
+    for i in 0..l.tails.len() {
+        let news = try { l.tails[i].pull(l.keep, l.query.zone, now)? } catch {
+            std.sys.IoError { kind, .. } => {
+                l.blame(mut b, hound.logs.Fault { path: l.tails[i].path.clone(), why: hound.logs.why_failed(kind), failed: true })
+                hound.tail.News.None
+            },
+            hound.source.Damaged { why } => {
+                l.blame(mut b, hound.logs.Fault { path: l.tails[i].path.clone(), why, failed: false })
+                hound.tail.News.None
+            },
+        }
+        if news is .Moved { moved = true }
+        if news is .Backlog { b.backlog = true }
+        if i == quiet.len() { quiet.push(true) }
+        if news is .More || news is .Backlog { quiet[i] = false }
+    }
+    moved
+}
+
+/// A fault that lasts is told once.
+priv fn Live.blame(mut l: Live, mut b: Batch, f: hound.logs.Fault) {
+    if l.told.insert("${f.path}: ${f.why}") { b.faults.push(f.clone()) }
+}
+
+/// Finds files that are new, and those that were renamed, by their identity.
+priv fn Live.look_around(mut l: Live, mut b: Batch) needs { std.sys.Fs } {
+    let logs = hound.logs.find(l.query.paths)
+    // A rotated file is missing for a moment.
+    for f in logs.faults { if !f.why.eq("not found") { l.blame(mut b, f) } }
+    let taken: Vec<bool> = [false for _ in logs.files]
+    for i in 0..l.tails.len() {
+        let there: Option<u64> = .None
+        for j in 0..logs.files.len() {
+            let f = logs.files[j]
+            let same = if f.id.is_some() { f.id == l.tails[i].id } else { f.path.eq(l.tails[i].path) }
+            if !same { continue }
+            taken[j] = true
+            // One file may have several names.
+            if there.is_none() || f.path.eq(l.tails[i].path) { there = .Some(j) }
+        }
+        if there is .Some(j) {
+            let f = logs.files[j]
+            l.tails[i].path = f.path.clone()
+            l.files[l.tails[i].file].path = f.path.clone()
+            l.files[l.tails[i].file].name = f.name.clone()
+            if l.tails[i].state is .Gone { l.tails[i].state = .Awake }
+        } else if !(l.tails[i].state is .Closed) {
+            l.tails[i].state = .Gone
+        }
+    }
+    for j in 0..logs.files.len() {
+        if taken[j] || !logs.files[j].is_in(.Plain) { continue }
+        let f = logs.files[j]
+        let new = hound.tail.Tail.fresh(f, l.files.len())
+        for t in l.tails {
+            if !is_copy(f.path, t.path) { continue }
+            new.state = .Closed
+            l.blame(mut b, hound.logs.Fault { path: f.path.clone(), why: "not followed: by its name a copy of ${t.path}", failed: false })
+            break
+        }
+        l.tails.push(new)
+        l.files.push(f.clone())
+    }
+}
+
+/// Whether `path` is what rotation calls a copy of `of`, such as `app.log.1`. Its lines were shown before.
+priv fn is_copy(path: str, of: str) -> bool {
+    path.len() > of.len() && path.starts_with(of) && (path.byte(of.len()) == '.' || path.byte(of.len()) == '-')
+}
+
+/// Finds the watched pivots between what was given and `ends`, and counts them.
+priv fn Live.search_new(mut l: Live, ends: [u64]) -> Vec<Sight> {
+    let out: Vec<Sight> = []
+    let wanted = [hound.logs.Wanted { pivot: l.state.steps[w.step].pivot.clone(), keep: std.u64.MAX } for w in l.watched]
+    let lines: Vec<u64> = [0 for _ in wanted]
+    for i in 0..ends.len() {
+        let t = l.tails[i]
+        if ends[i] == t.given { continue }
+        let events: Vec<hound.logs.Caught> = []
+        let d: [u8] = t.text
+        hound.logs.collect(d[t.given..ends[i]], t.file, t.lines + 1, t.last, l.hunt, wanted, t.context(l.query.zone), l.query.window, mut lines, mut events)
+        for c in move events { out.push(Sight { tail: i, caught: c }) }
+    }
+    for s in mut out {
+        for m in s.caught.by { l.count_rivals(m.pivot, s.caught.event.text) }
+        // From here on by step, since `watched` changes.
+        for k in 0..s.caught.by.len() { s.caught.by[k].pivot = l.watched[s.caught.by[k].pivot].step }
+    }
+    for w in 0..lines.len() { l.watched[w].lines += lines[w] }
+    out
+}
+
+/// Applies the hub rule to the new counts.
+priv fn Live.judge_watched(mut l: Live, mut b: Batch) {
+    let changed = false
+    for w in l.watched {
+        let s = l.state.steps[w.step]
+        let fate = verdict(l.query, s.pivot, s.rival_family, w.lines, w.rivals.len())
+        if !same_kind(s.fate, fate) {
+            b.steps.push(w.step)
+            changed = true
+        }
+        l.state.steps[w.step].fate = fate
+    }
+    if !changed { return }
+    l.cut_loose(mut b)
+    let left: Vec<Watched> = []
+    for w in move std.mem.replace(mut l.watched, []) { if is_alive(l.state.steps[w.step].fate) { left.push(w) } }
+    l.watched = left
+    l.aim()
+}
+
+/// Gives up what only a refused pivot led to, and what that led to in turn.
+priv fn Live.cut_loose(mut l: Live, mut b: Batch) {
+    let again = false
+    for w in l.watched {
+        let .Some(p) = l.state.steps[w.step].parent else { continue }
+        let pivot = l.state.steps[w.step].pivot.clone()
+        if !(l.state.steps[w.step].fate is .Followed { .. }) || is_alive(l.state.steps[p].fate) || hound.trail.trusted(l.query, pivot) { continue }
+        let by = match l.state.steps[p].fate { .Cut { by } => by.clone(), _ => l.state.steps[p].label.clone() }
+        l.state.steps[w.step].fate = .Cut { by }
+        // Something else may lead to it again.
+        let _ = l.state.seen.remove(pivot)
+        b.steps.push(w.step)
+        again = true
+    }
+    if again { l.cut_loose(mut b) }
+}
+
+priv fn same_kind(a: hound.trail.Fate, b: hound.trail.Fate) -> bool {
+    (a is .Followed { .. } && b is .Followed { .. }) || (a is .Wide { .. } && b is .Wide { .. })
+}
+
+/// The hub rule of `hound.trail`, on counts.
+priv fn verdict(q: hound.trail.Query, p: hound.pivot.Pivot, family: str, lines: u64, rivals: u64) -> hound.trail.Fate {
+    let over = lines > hound.trail.MAX_LINES
+    if hound.trail.trusted(q, p) { return if over { .Wide { lines } } else { .Followed { lines } } }
+    if over { return .Flood }
+    if rivals > hound.trail.MAX_RIVALS { .Shared { lines, rivals, family: family.clone() } } else { .Followed { lines } }
+}
+
+/// Adds to the batch the events of `sights` that are still on the trail and were not shown yet. Returns
+/// what they lead to. The marks of `sights` are steps.
+priv fn Live.show(mut l: Live, sights: [Sight], mut b: Batch) -> Vec<hound.trail.Lead> {
+    let next: Vec<hound.trail.Lead> = []
+    for s in sights {
+        let via: Option<u64> = .None
+        let source: Option<u64> = .None
+        for m in s.caught.by {
+            let fate = l.state.steps[m.pivot].fate
+            if via.is_none() && is_alive(fate) { via = .Some(m.pivot) }
+            if source.is_none() && fate is .Followed { .. } { source = .Some(m.pivot) }
+        }
+        let .Some(v) = via else { continue }
+        let e = s.caught.event
+        if !l.tails[s.tail].shown.contains(e.line) {
+            l.tails[s.tail].shown.insert(e.line, v)
+            b.found.push(hound.trail.Found { event: e.clone(), via: v })
+        }
+        // Also from events shown before: what they lead to may be nearer now.
+        if source is .Some(p) { l.gather(e.text, p, mut next) }
+    }
+    next
+}
+
+priv fn Live.gather(mut l: Live, text: [u8], step: u64, mut next: Vec<hound.trail.Lead>) {
+    let pivot = l.state.steps[step].pivot.clone()
+    let far = depth(l.state.steps, step) + 1
+    // In a finished log the shortest way to a pivot is found first. Here it may come later, and the
+    // verdict depends on it.
+    for t in hound.pivot.tokens(text) {
+        let .Some(m) = l.met.lookup(t.pivot) else { continue }
+        if m.depth > far && !(l.state.steps[m.step].fate is .Flood) { let _ = l.state.seen.remove(t.pivot) }
+    }
+    let steps = l.state.steps.len()
+    hound.trail.gather(mut l.state, l.query, text, pivot, step, mut next)
+    for i in steps..l.state.steps.len() { l.met.insert(l.state.steps[i].pivot.clone(), Met { step: i, depth: far }) }
+}
+
+/// Records what became of `lead`, in place of an earlier verdict on the same pivot. Returns its step.
+priv fn Live.put(mut l: Live, lead: hound.trail.Lead, move fate: hound.trail.Fate, mut b: Batch) -> u64 {
+    let step = l.state.steps.len()
+    if l.met.lookup(lead.pivot) is .Some(m) {
+        step = m.step
+        l.state.steps[step] = lead.step(move fate)
+        b.steps.push(step)
+    } else {
+        l.state.steps.push(lead.step(move fate))
+    }
+    l.met.insert(lead.pivot.clone(), Met { step, depth: depth(l.state.steps, step) })
+    step
+}
+
+/// Lines that belong to an event shown earlier, written after it was.
+priv fn Live.show_rest(mut l: Live, ends: [u64], mut b: Batch, mut next: Vec<hound.trail.Lead>) {
+    for i in 0..ends.len() {
+        let t = l.tails[i]
+        let .Some(head) = t.head else { continue }
+        let .Some(via) = t.shown.lookup(head) else { continue }
+        let c = t.context(l.query.zone)
+        let all: [u8] = t.text
+        let d = all[t.given..ends[i]]
+        let pos: u64 = 0
+        let line = t.lines + 1
+        while pos < d.len() {
+            let end = hound.logs.line_end(d, pos)
+            // From a line with a pivot of its own on, the rest is shown already.
+            if t.shown.contains(line) || hound.stamp.read(d[pos..end], c).is_some() { break }
+            pos = end + 1
+            line += 1
+        }
+        if pos == 0 { continue }
+        let e = hound.logs.event_of(d[0..pos], t.file, t.lines + 1, t.last)
+        if l.state.steps[via].fate is .Followed { .. } { l.gather(e.text, via, mut next) }
+        b.found.push(hound.trail.Found { event: e, via })
+    }
+}
+
+/// Judges `leads` by the recent text of all files, shows the events of those worth following, and returns
+/// what these lead to.
+priv fn Live.follow(mut l: Live, move leads: Vec<hound.trail.Lead>, ends: [u64], mut b: Batch) -> Vec<hound.trail.Lead> {
+    let near: Vec<hound.trail.Lead> = []
+    for lead in move leads {
+        let far = if lead.parent is .Some(p) { depth(l.state.steps, p) >= l.query.hops } else { false }
+        if far {
+            let _ = l.put(lead, move .HopLimit, mut b)
+        } else if l.watched.len() + near.len() >= MAX_WATCHED {
+            let _ = l.put(lead, move .FrontierFull, mut b)
+        } else {
+            near.push(lead)
+        }
+    }
+    if near.is_empty() { return [] }
+
+    let wanted = [hound.logs.Wanted { pivot: n.pivot.clone(), keep: if hound.trail.trusted(l.query, n.pivot) { std.u64.MAX } else { hound.trail.MAX_LINES } } for n in near]
+    let hunt = hound.pivot.Hunt.new([n.pivot.clone() for n in near])
+    let lines: Vec<u64> = [0 for _ in near]
+    let sights: Vec<Sight> = []
+    for i in 0..ends.len() {
+        let t = l.tails[i]
+        let events: Vec<hound.logs.Caught> = []
+        let d: [u8] = t.text
+        hound.logs.collect(d[0..ends[i]], t.file, t.above + 1, t.open, hunt, wanted, t.context(l.query.zone), l.query.window, mut lines, mut events)
+        for c in move events { sights.push(Sight { tail: i, caught: c }) }
+    }
+    let placed: Vec<u64> = []
+    for i in 0..near.len() {
+        // The first report may have counted more than the recent text holds.
+        if l.met.lookup(near[i].pivot) is .Some(m) { lines[i] = std.num.max(lines[i], lines_of(l.state.steps[m.step].fate)) }
+        placed.push(l.put(near[i], move .Followed { lines: lines[i] }, mut b))
+    }
+    let others: Vec<Watched> = []
+    for w in move std.mem.replace(mut l.watched, []) { if !placed.contains(w.step) { others.push(w) } }
+    l.watched = others
+    let base = l.watched.len()
+    for i in 0..near.len() { l.watched.push(Watched { step: placed[i], lines: lines[i], rivals: Set.new() }) }
+    for s in mut sights {
+        for m in s.caught.by { if lines[m.pivot] <= hound.trail.MAX_LINES { l.count_rivals(base + m.pivot, s.caught.event.text) } }
+        for k in 0..s.caught.by.len() { s.caught.by[k].pivot = placed[s.caught.by[k].pivot] }
+    }
+    let new: Vec<Watched> = []
+    for i in base..l.watched.len() {
+        let s = l.state.steps[l.watched[i].step]
+        l.state.steps[l.watched[i].step].fate = verdict(l.query, s.pivot, s.rival_family, l.watched[i].lines, l.watched[i].rivals.len())
+    }
+    for w in move std.mem.replace(mut l.watched, []) { if is_alive(l.state.steps[w.step].fate) { new.push(w) } }
+    l.watched = new
+    l.aim()
+    l.show(sights, mut b)
+}
+
+/// Reports what is added to the files until nobody reads the output any more.
+pub fn follow(mut l: hound.live.Live, mut out: hound.report.Writer) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let walked = std.sys.Clock.now()
+    let walk_gap = WALK_NS
+    loop {
+        let start = std.sys.Clock.now()
+        let walk = start - walked >= walk_gap
+        let b = l.turn(walk, std.sys.Clock.wall().ns)
+        for f in b.faults { std.sys.Stdio.eprintln("hound: ${f.path}: ${f.why}") }
+        if !out.write_batch(l.files, l.state.steps, b)? { return }
+        let took = std.sys.Clock.now() - start
+        // Looking must stay a small part of the time, however many files there are.
+        if walk {
+            walked = start
+            walk_gap = std.num.max(WALK_NS, took * 20)
+        }
+        if !b.backlog { std.sys.Clock.sleep(std.time.Duration { ns: std.num.max(TURN_NS, took * 4).to_i64() }) }
+    }
+}

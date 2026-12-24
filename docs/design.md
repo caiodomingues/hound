@@ -17,8 +17,11 @@ identifiers to follow, and showing the user what was not followed.
 | `logs` | files, chunks, line numbers, and which lines form one event |
 | `trail` | hops and the hub rule |
 | `report` | text and JSON output |
+| `tail` | one growing file: rotation, line numbers and which events are complete |
+| `live` | the trail over files that grow |
 
-`trail.track(Query) -> Trail` is the only entry point.
+`trail.track(Query) -> Trail` does a whole run. `live.Live.new` takes over from there, and `Live.turn` does one
+step: it never waits, so tests drive it without time.
 
 **Frontier rescan.** Each hop is one sequential pass over the files that searches for every pivot found
 by the previous hop. H hops cost at most H+1 passes. Memory follows the trail, not the logs.
@@ -75,6 +78,21 @@ where it was seen. Only the text report shows the decoded message.
 **Nothing is dropped silently.** Reports match on `Fate` without a catch-all, so a new outcome does not
 compile until both formats show it.
 
+**Following goes on from a finished run.** Each turn treats what was added to all files as one small log: known
+pivots are searched for first, then what they lead to, hop by hop, in the recent text of every file. Only the
+recent text, because a pass over the whole logs for each new id would never catch up on a busy server.
+
+- **The verdict can come late.** A finished log is judged with every line in view. Here a hub looks like an
+  ordinary id until enough of it was seen, so it is dropped later, with whatever only it led to (`Fate.Cut`).
+- **A shorter way counts.** Breadth first finds the shortest way to each pivot. Live, the longer one may come
+  first and end at the hop limit, so a pivot met nearer to the scent is judged again. Without that, one trail
+  on real logs lost 93 of its 465 lines.
+- **Files are known by their number, not their name.** That tells a renamed log from a new one. They are opened
+  only to read, because an open file can keep its owner from renaming it on Windows.
+
+It was checked by feeding logs in random pieces to a followed directory and comparing with a plain run on the
+result.
+
 ## Synthesis decision
 
 Two designs were sketched independently and scored by a separate reviewer: this one, and a one-pass
@@ -103,4 +121,3 @@ index from identifier hashes to events. The rescan was the base by both readings
 
 - The limits 200 and 3 held up on 730 MB of logs from two small production servers: they refused users
   and content shared by many requests. Larger systems are untested.
-- `--follow`: tail with the settled pivots as a fixed `Hunt`; new pivots apply forward only.

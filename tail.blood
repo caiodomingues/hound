@@ -1,0 +1,268 @@
+/// One plain file that may still grow. Turns what is added to it into whole events.
+namespace hound.tail
+
+/// The recent text of a file, in memory. No descriptor is held between reads: on Windows that could keep
+/// the owner of a log from rotating it.
+pub struct Tail {
+    pub path: str
+    /// Index into the files of the trail.
+    pub file: u64
+    pub id: Option<std.sys.FileId>
+    pub state: hound.tail.State
+    /// Bytes of the file read, or, while asleep, to be passed over.
+    priv at: u64
+    /// Starts at the start of a line.
+    pub text: std.bytes.Bytes
+    /// Lines before `text`, and the stamp in force there.
+    pub above: u64
+    pub open: Option<hound.stamp.Stamp>
+    /// How much of `text` has been given out, the lines before that point, and the stamp in force there.
+    pub given: u64
+    pub lines: u64
+    pub last: Option<hound.stamp.Stamp>
+    /// Line of the event begun before `given`, which later lines may belong to.
+    pub head: Option<u64>
+    /// Length of a last line without a line break that the first report has shown as it was.
+    priv stub: u64
+    /// Lines on which an event already shown starts, and the step that led to it.
+    pub shown: Map<u64, u64>
+    /// Lines may name no year.
+    priv written: i64
+}
+
+@derive(Copy, Eq)
+pub enum State {
+    Awake
+    /// Its lines have not been counted. That is done if it ever grows.
+    Asleep
+    /// Not text, or compressed.
+    Closed
+    /// No longer in any of the paths. Kept, so that it is known if it comes back.
+    Gone
+}
+
+@derive(Copy, Eq)
+pub enum News {
+    None
+    /// Text was added.
+    More
+    /// Text was added, and there is more to read.
+    Backlog
+    /// The path is now another file, or none.
+    Moved
+}
+
+/// Holds whole an event that is written in pieces, up to this length.
+priv const HOLD: u64 = 16_384
+/// Most to read at once.
+priv const STEP: u64 = 4_194_304
+
+/// A file to read from its first byte.
+pub fn Tail.fresh(f: hound.logs.LogFile, file: u64) -> hound.tail.Tail {
+    Tail {
+        path: f.path.clone(), file, id: f.id, state: .Awake, at: 0, text: std.bytes.Bytes.new(), above: 0, open: .None,
+        given: 0, lines: 0, last: .None, head: .None, stub: 0, shown: Map.new(), written: f.written,
+    }
+}
+
+/// A file of which only what is added from now on matters.
+pub fn Tail.asleep(f: hound.logs.LogFile, file: u64) -> hound.tail.Tail {
+    let t = Tail.fresh(f, file)
+    t.at = f.len
+    t.state = if f.is_in(.Plain) { .Asleep } else { .Closed }
+    t
+}
+
+/// A file read up to `f.len`, with up to `keep` of its last bytes.
+pub fn Tail.resumed(f: hound.logs.LogFile, file: u64, keep: u64, zone: hound.stamp.Zone) -> hound.tail.Tail needs { std.sys.Fs } {
+    let t = Tail.asleep(f, file)
+    let .Some(lines) = f.lines else {
+        t.state = .Closed
+        return t
+    }
+    if t.state is .Closed { return t }
+    // A missing file is looked for again like any that moved.
+    try { wake(mut t, lines, keep, hound.stamp.Context { zone, written: f.written })? } catch {
+        std.sys.IoError { .. } => { return t },
+        hound.source.Damaged { .. } => { return t },
+    }
+    t
+}
+
+/// Loads the last `keep` bytes before `at`; there are `lines` line breaks before it.
+priv fn wake(mut t: Tail, lines: u64, keep: u64, assumed: hound.stamp.Context) needs { std.sys.Fs } fails { std.sys.IoError, hound.source.Damaged } {
+    t.state = .Awake
+    t.above = lines
+    t.lines = lines
+    if t.at < 2 {
+        t.at = 0
+        t.above = 0
+        t.lines = 0
+        return
+    }
+    let fd = std.sys.Fs.open(t.path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    if std.sys.Fs.stat_fd(fd)?.file_id() != t.id { return }
+    let source = hound.source.Source.new(fd, t.at)?
+    if source.is_packed() {
+        t.state = .Closed
+        return
+    }
+    let from = if t.at > keep { t.at - keep } else { 0 }
+    if from > 0 { source.skip_to(from) }
+    while !source.is_done() { source.fill(fd, STEP, mut t.text)? }
+    if hound.logs.is_binary(t.text) {
+        t.state = .Closed
+        t.text.clear()
+        return
+    }
+    if from > 0 {
+        let start = next_event(t.text, 0, assumed)
+        t.text.consume(start)
+    }
+
+    let whole: [u8] = t.text
+    t.given = if std.bytes.rfind_byte(whole, '\n') is .Some(nl) { nl + 1 } else { 0 }
+    t.stub = whole.len() - t.given
+    t.above = lines - std.num.min(lines, std.bytes.count_byte(whole, '\n'))
+    let at = whole.len()
+    while at > 0 && t.last.is_none() {
+        at = hound.logs.line_start(whole, at - 1)
+        t.last = hound.stamp.read(whole[at..hound.logs.line_end(whole, at)], assumed)
+    }
+    if t.last.is_some() { t.head = .Some(t.above + std.bytes.count_byte(whole[0..at], '\n') + 1) }
+}
+
+/// Reads what was added since the last time. `now` is the time of day.
+pub fn Tail.pull(mut t: hound.tail.Tail, keep: u64, zone: hound.stamp.Zone, now: i64) -> hound.tail.News needs { std.sys.Fs } fails { std.sys.IoError, hound.source.Damaged } {
+    if t.state is .Closed || t.state is .Gone { return .None }
+    // Opening every file at every turn costs more than asking for its size.
+    let seen = try { std.sys.Fs.stat(t.path)? } catch { e => {
+        if e.kind is .NotFound { return .Moved }
+        fail e
+    } }
+    if seen.file_id() != t.id { return .Moved }
+    if seen.len == t.at { return .None }
+    let fd = std.sys.Fs.open(t.path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd)?
+    if st.file_id() != t.id { return .Moved }
+    t.written = std.num.max(st.modified.ns, now)
+    if st.len < t.at { restart(mut t) }
+    if t.state is .Asleep {
+        let lines = count_lines(fd, t.at)?
+        wake(mut t, lines, keep, hound.stamp.Context { zone, written: t.written })?
+        if t.state is .Closed { return .None }
+    }
+    // Two bytes tell how it is stored.
+    if st.len < 2 { return .None }
+    let before = t.text.len()
+    let new = t.at == 0
+    let to = std.num.min(st.len, t.at + STEP)
+    let source = hound.source.Source.new(fd, to)?
+    if source.is_packed() {
+        t.state = .Closed
+        return .None
+    }
+    if !new { source.skip_to(t.at) }
+    while !source.is_done() { source.fill(fd, STEP, mut t.text)? }
+    t.at = to
+    if new && hound.logs.is_binary(t.text) {
+        t.state = .Closed
+        t.text.clear()
+        fail hound.source.Damaged { why: "skipped: not a text file" }
+    }
+    if to < st.len { .Backlog } else if t.text.len() > before { .More } else { .None }
+}
+
+/// The file was emptied and is being written again.
+priv fn restart(mut t: Tail) {
+    t.at = 0
+    t.state = .Awake
+    t.text.clear()
+    t.above = 0
+    t.open = .None
+    t.given = 0
+    t.lines = 0
+    t.last = .None
+    t.head = .None
+    t.stub = 0
+    t.shown = Map.new()
+}
+
+/// Start of the first line after `from` that has a time, if one is near; else of the first line, or the end.
+priv fn next_event(d: [u8], from: u64, assumed: hound.stamp.Context) -> u64 {
+    let first = std.num.min(hound.logs.line_end(d, from) + 1, d.len())
+    let at = first
+    while at < d.len() && at < first + HOLD * 4 {
+        let end = hound.logs.line_end(d, at)
+        if hound.stamp.read(d[at..end], assumed).is_some() { return at }
+        at = end + 1
+    }
+    first
+}
+
+priv fn count_lines(fd: std.os.Fd, len: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, hound.source.Damaged } {
+    let source = hound.source.Source.new(fd, len)?
+    let lines: u64 = 0
+    let some = std.bytes.Bytes.new()
+    while !source.is_done() && !source.is_packed() {
+        some.clear()
+        source.fill(fd, hound.logs.CHUNK, mut some)?
+        lines += std.bytes.count_byte(some, '\n')
+    }
+    lines
+}
+
+pub fn Tail.context(t: hound.tail.Tail, zone: hound.stamp.Zone) -> hound.stamp.Context { hound.stamp.Context { zone, written: t.written } }
+
+/// End of the text that may be given out next, from `given` on. The last event is held until another one
+/// follows it, or until nothing was added for a while, which is what `quiet` says. A line is never given
+/// out before its line break.
+pub fn Tail.ready(mut t: hound.tail.Tail, quiet: bool, assumed: hound.stamp.Context) -> u64 {
+    let all: [u8] = t.text
+    if t.stub > 0 {
+        let end = hound.logs.line_end(all, t.given)
+        if end == all.len() { return t.given }
+        let line = all[t.given..end]
+        let same = line.len() == t.stub || (line.len() == t.stub + 1 && line[t.stub] == '\r')
+        t.stub = 0
+        if same {
+            t.given = end + 1
+            t.lines += 1
+        } else {
+            // It was cut short in the first report.
+            let _ = t.shown.remove(t.lines + 1)
+        }
+    }
+    let rest = all[t.given..]
+    let .Some(nl) = std.bytes.rfind_byte(rest, '\n') else { return t.given }
+    if quiet { return t.given + nl + 1 }
+    let done = hound.logs.complete(rest, assumed)
+    // Either no line has a time, or only the first.
+    if done == nl + 1 && done < HOLD && hound.stamp.read(rest[0..hound.logs.line_end(rest, 0)], assumed).is_some() { return t.given }
+    t.given + done
+}
+
+/// The text up to `to` has been dealt with. Keeps about the last `keep` bytes of it.
+pub fn Tail.give(mut t: hound.tail.Tail, to: u64, keep: u64, assumed: hound.stamp.Context) {
+    let all: [u8] = t.text
+    let at = to
+    while at > t.given {
+        at = hound.logs.line_start(all, at - 1)
+        if hound.stamp.read(all[at..hound.logs.line_end(all, at)], assumed) is .Some(s) {
+            t.last = .Some(s)
+            t.head = .Some(t.lines + std.bytes.count_byte(all[t.given..at], '\n') + 1)
+            break
+        }
+    }
+    t.lines += std.bytes.count_byte(all[t.given..to], '\n')
+    t.given = to
+    if to < keep * 2 { return }
+    // Forget up to an event, so that none is kept without its first line.
+    let start = next_event(all[0..to], to - keep, assumed)
+    t.above += std.bytes.count_byte(all[0..start], '\n')
+    t.open = .None
+    t.given -= start
+    t.text.consume(start)
+}

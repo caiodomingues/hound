@@ -1,0 +1,237 @@
+namespace hound.live_tests
+
+/// 2026-12-23T12:05:00Z
+const NOW: i64 = 1_798_027_500_000_000_000
+
+fn add(path: str, text: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/logs")?
+    let fd = std.sys.Fs.open(path, .Append)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, text)?
+}
+
+fn start(scent: str, hops: u64 = 2, window: hound.stamp.Window = hound.stamp.Window.all()) -> hound.live.Live needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { hound.pivot.BadScent, hound.stamp.BadZone } {
+    let q = hound.trail.Query { scent: hound.pivot.of_scent(scent)?, paths: ["/logs"], hops, through: [], zone: hound.stamp.Zone.parse("Z")?, window }
+    let t = hound.trail.track(q)
+    hound.live.Live.new(move q, move t)
+}
+
+fn at(l: hound.live.Live, b: hound.live.Batch) -> str {
+    std.text.join(["${l.files[f.event.file].name}:${f.event.line}" for f in b.found], " ")
+}
+
+/// One turn that reads, and a quiet one that lets go of the last event of each file.
+fn turns(mut l: hound.live.Live, walk: bool = false) -> str needs { std.sys.Fs } {
+    let a = l.turn(walk, NOW)
+    let first = at(l, a)
+    let b = l.turn(false, NOW)
+    let second = at(l, b)
+    if first.is_empty() { second } else if second.is_empty() { first } else { "$first | $second" }
+}
+
+fn fate(l: hound.live.Live, label: str) -> Option<hound.trail.Fate> {
+    let last: Option<hound.trail.Fate> = .None
+    for s in l.state.steps { if s.label.eq(label) { last = .Some(s.fate.clone()) } }
+    last
+}
+
+test "nothing is repeated, and what is added is shown once with its line number" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.MemFs } {
+        add("/logs/a.log", "2026-12-23 12:00:00 other\n2026-12-23 12:00:01 req_8f2a one\n")?
+        let l = start("req_8f2a")?
+        assert turns(mut l) == ""
+        add("/logs/a.log", "2026-12-23 12:00:02 req_8f2a two\n2026-12-23 12:00:03 req_77bb\n2026-12-23 12:00:04 req_8f2a three\n")?
+        assert turns(mut l) == "a.log:3 | a.log:5"
+        assert turns(mut l) == ""
+    }
+}
+
+test "an identifier met live is found on lines written before the one that ties it to the trail" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.MemFs } {
+        add("/logs/worker.log", "2026-12-23 12:00:00 job=991 queued\n")?
+        let l = start("req_8f2a")?
+        add("/logs/worker.log", "2026-12-23 12:00:02 job=991 started\n2026-12-23 12:00:03 job=17 other\n")?
+        assert turns(mut l) == ""
+        add("/logs/api.log", "2026-12-23 12:00:01 req_8f2a job=991\n2026-12-23 12:00:04 end\n")?
+        assert turns(mut l, true) == "worker.log:1 api.log:1 worker.log:2"
+        assert fate(l, "job=991") == .Some(.Followed { lines: 3 })
+        add("/logs/worker.log", "2026-12-23 12:00:05 job=991 failed\n")?
+        assert turns(mut l) == "worker.log:4"
+    }
+}
+
+test "an event written in pieces is shown whole, and what comes late is shown as its continuation" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.MemFs } {
+        add("/logs/a.log", "2026-12-23 12:00:00 start\n")?
+        let l = start("req_8f2a")?
+        add("/logs/a.log", "2026-12-23 12:00:01 req_8f2a failed\n    at one\n")?
+        assert at(l, l.turn(false, NOW)) == ""
+        add("/logs/a.log", "    at two\n    at thr")?
+        assert at(l, l.turn(false, NOW)) == ""
+        let whole = l.turn(false, NOW)
+        assert at(l, whole) == "a.log:2"
+        assert whole.found[0].event.text.to_str()? == "2026-12-23 12:00:01 req_8f2a failed\n    at one\n    at two"
+        add("/logs/a.log", "ee\n2026-12-23 12:00:02 next\n    at none\n")?
+        let rest = l.turn(false, NOW)
+        assert at(l, rest) == "a.log:5"
+        assert rest.found[0].event.text.to_str()? == "    at three"
+        assert rest.found[0].event.when == whole.found[0].event.when
+        assert turns(mut l) == ""
+    }
+}
+
+test "a line cut short in the first report is shown again when it is whole, and only then" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.MemFs } {
+        add("/logs/a.log", "2026-12-23 12:00:00 req_8f2a job")?
+        add("/logs/b.log", "2026-12-23 12:00:01 req_8f2a")?
+        let l = start("req_8f2a")?
+        assert turns(mut l) == ""
+        add("/logs/a.log", "=991\n")?
+        add("/logs/b.log", "\r\n    more\n2026-12-23 12:00:03 job=991\n")?
+        let b = l.turn(false, NOW)
+        assert at(l, b) == "b.log:2"
+        assert turns(mut l) == "a.log:1 b.log:3"
+    }
+}
+
+test "an identifier that turns out to be shared is given up, with what only it led to" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.MemFs } {
+        add("/logs/a.log", "2026-12-23 12:00:00 start\n")?
+        let l = start("req_0000a")?
+        add("/logs/a.log", "2026-12-23 12:00:01 req_0000a user=42\n2026-12-23 12:00:01 req_0000b user=42\n2026-12-23 12:00:02 end\n")?
+        assert at(l, l.turn(false, NOW)) == "a.log:2 a.log:3"
+        assert fate(l, "req_0000b") == .Some(.Followed { lines: 1 })
+        add("/logs/a.log", "2026-12-23 12:00:03 req_0000c user=42\n2026-12-23 12:00:03 req_0000d user=42\n2026-12-23 12:00:03 req_0000e user=42\n2026-12-23 12:00:03 req_0000b\n2026-12-23 12:00:04 req_0000a\n2026-12-23 12:00:05 end\n")?
+        let b = l.turn(false, NOW)
+        assert fate(l, "user=42") == .Some(.Shared { lines: 5, rivals: 4, family: "req" })
+        assert fate(l, "req_0000b") == .Some(.Cut { by: "user=42" })
+        assert b.steps.len() == 2
+        assert at(l, b) == "a.log:9"
+    }
+}
+
+test "an identifier refused in the first report stays refused" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.MemFs } {
+        for c in ["a", "b", "c", "d", "e"] { add("/logs/a.log", "2026-12-23 12:00:01 req_0000$c user=42\n")? }
+        let l = start("req_0000a")?
+        add("/logs/a.log", "2026-12-23 12:00:02 req_0000a user=42\n2026-12-23 12:00:02 req_0000f user=42\n")?
+        assert turns(mut l) == "a.log:6"
+    }
+}
+
+test "hops are counted from the scent" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.MemFs } {
+        add("/logs/a.log", "2026-12-23 12:00:00 req_8f2a job=991\n")?
+        let l = start("req_8f2a", 1)?
+        add("/logs/a.log", "2026-12-23 12:00:01 job=991 pay_77aa1\n2026-12-23 12:00:02 pay_77aa1\n2026-12-23 12:00:03 end\n")?
+        let b = l.turn(false, NOW)
+        assert at(l, b) == "a.log:2"
+        assert fate(l, "pay_77aa1") == .Some(.HopLimit)
+        assert b.steps.len() == 1
+    }
+}
+
+test "a shorter way to an identifier, found later, counts" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.MemFs } {
+        add("/logs/a.log", "2026-12-23 12:00:00 req_8f2a job=991\n2026-12-23 12:00:01 job=991 pay_77aa1\n2026-12-23 12:00:02 pay_77aa1 inv_5150a\n2026-12-23 12:00:03 inv_5150a msg_4040b\n")?
+        let l = start("req_8f2a")?
+        assert fate(l, "inv_5150a") == .Some(.HopLimit)
+        add("/logs/a.log", "2026-12-23 12:00:04 req_8f2a pay_77aa1\n2026-12-23 12:00:05 end\n")?
+        let b = l.turn(false, NOW)
+        assert at(l, b) == "a.log:4 a.log:5"
+        assert fate(l, "inv_5150a") == .Some(.Followed { lines: 2 })
+        assert fate(l, "msg_4040b") == .Some(.HopLimit)
+        assert b.steps.len() == 3
+    }
+}
+
+test "a rotated log is read to its end, and then the new one" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.MemFs } {
+        add("/logs/a.log", "2026-12-23 12:00:00 req_8f2a one\n")?
+        let l = start("req_8f2a")?
+        add("/logs/a.log", "2026-12-23 12:00:01 req_8f2a two\n")?
+        std.sys.Fs.rename("/logs/a.log", "/logs/a.log.1")?
+        add("/logs/a.log", "2026-12-23 12:00:03 req_8f2a four\n")?
+        add("/logs/a.log.1", "2026-12-23 12:00:02 req_8f2a three\n")?
+        assert turns(mut l) == "a.log.1:2 | a.log.1:3 a.log:1"
+        std.sys.Fs.rename("/logs/a.log.1", "/logs/a.log.2")?
+        std.sys.Fs.rename("/logs/a.log", "/logs/a.log.1")?
+        assert turns(mut l, true) == ""
+        add("/logs/a.log", "2026-12-23 12:00:04 req_8f2a five\n")?
+        assert turns(mut l, true) == "a.log:1"
+    }
+}
+
+test "a log copied and emptied starts over, and the copy is not read" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.MemFs } {
+        add("/logs/a.log", "2026-12-23 12:00:00 req_8f2a one, and a long line\n")?
+        let l = start("req_8f2a")?
+        add("/logs/a.log.1", std.sys.Fs.read_text("/logs/a.log")?)?
+        let fd = std.sys.Fs.open("/logs/a.log", .Truncate)?
+        std.sys.Fs.close_quiet(move fd)
+        add("/logs/a.log", "2026-12-23 12:00:05 req_8f2a two\n")?
+        let b = l.turn(true, NOW)
+        assert b.faults.len() == 1 && b.faults[0].why.starts_with("not followed: by its name a copy")
+        assert turns(mut l, true) == "a.log:1"
+    }
+}
+
+test "a file left closed by --since is read from where it was if it grows" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.MemFs } {
+        add("/logs/a.log", "2026-12-20 12:00:00 req_8f2a old\n2026-12-20 12:00:01 other\n")?
+        let old: std.sys.FileTime = .At(std.time.Timestamp { ns: NOW - 86_400_000_000_000 })
+        std.sys.Fs.set_times("/logs/a.log", old, old)?
+        let l = start("req_8f2a", 2, hound.stamp.Window { from: NOW - 3_600_000_000_000, to: std.i64.MAX })?
+        assert l.files.len() == 1 && l.width() == 1
+        add("/logs/a.log", "2026-12-23 12:04:00 req_8f2a new\n")?
+        assert turns(mut l) == "a.log:3"
+    }
+}
+
+test "UTF-16 and undated syslog lines are read as they grow" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/logs")?
+        std.sys.Fs.write("/logs/w.log", b"\xff\xfeo\x00k\x00\n\x00")?
+        let l = start("r=17")?
+        add("/logs/w.log", b"r\x00=\x001\x007\x00\n")?
+        let _ = l.turn(false, NOW)
+        add("/logs/w.log", b"\x00")?
+        assert turns(mut l) == "w.log:2"
+        add("/logs/s.log", "Dec 23 12:04:00 box app: r=17\n")?
+        let _ = l.turn(true, NOW)
+        let b = l.turn(false, NOW)
+        assert b.found[0].event.when == .Some(hound.stamp.Stamp { ns: NOW - 60_000_000_000, zoned: false })
+    }
+}
+
+test "text past what is kept is forgotten without losing count" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.MemFs } {
+        add("/logs/a.log", "2026-12-23 12:00:00 start\n")?
+        let l = start("req_8f2a")?
+        let filler = std.bytes.Bytes.new()
+        for _ in 0..20_000 { filler.push_str("2026-12-23 12:00:01 nothing to see on this line, which is only here to fill\n") }
+        for turn in 1..=3u64 {
+            add("/logs/a.log", std.text.from_utf8_lossy(filler))?
+            add("/logs/a.log", "2026-12-23 12:00:02 req_8f2a\n")?
+            assert turns(mut l) == "a.log:${1 + turn * 20_001}"
+        }
+    }
+}
+
+test "what a turn brought, in both formats" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Stdio.Capture } {
+        add("/logs/a.log", "2026-12-23 12:00:00 start\n")?
+        let l = start("req_8f2a")?
+        add("/logs/a.log", "2026-12-23 12:00:01 req_8f2a job=991 took=5\n2026-12-24 12:00:02 job=991\n2026-12-24 12:00:03 end\n")?
+        let b = l.turn(false, NOW)
+        let z = hound.stamp.Zone.parse("Z")?
+        let text = hound.report.Writer.new(z, .Text)
+        assert text.write_batch(l.files, l.state.steps, b)?
+        assert std.sys.Stdio.Capture.stdout_text()? == "trail:         req_8f2a -> job=991\nignored keys:  took\n2026-12-23 12:00:01.000  a.log:2  2026-12-23 12:00:01 req_8f2a job=991 took=5\n2026-12-24 12:00:02.000  a.log:3  2026-12-24 12:00:02 job=991  (via job=991)\n"
+        std.sys.Stdio.Capture.clear_stdout()
+        let json = hound.report.Writer.new(z, .JsonLines)
+        assert json.write_batch(l.files, l.state.steps, b)?
+        assert std.sys.Stdio.Capture.stdout_text()?.starts_with("{\"type\":\"pivot\",\"pivot\":\"job=991\",\"from\":\"req_8f2a\",\"fate\":\"followed\",\"lines\":2}\n{\"type\":\"ignored\",\"key\":\"took\"}\n{\"type\":\"event\"")
+        assert hound.run(["track", "req_8f2a", "/logs", "--follow", "--until", "1h"], NOW) == 2
+    }
+}

@@ -45,6 +45,7 @@ hound track req_8f2a ./logs --hops 0            # search only, no hops (default:
 hound track req_8f2a ./logs --through user=42   # follow something hound would refuse
 hound track req_8f2a ./logs --since 2h           # or 90m, 3d, 2026-12-23, 2026-12-23T12:04; also --until
 hound track req_8f2a ./logs --zone -03:00       # for times without a zone, and for display
+hound track req_8f2a ./logs --follow            # then keep reading what is added, until Ctrl+C
 hound track req_8f2a ./logs --json              # one JSON object per line, times in UTC
 ```
 
@@ -65,6 +66,30 @@ Everything not followed is printed with its reason. Unstamped lines belong to th
 
 `--since` and `--until` act as if the rest of the log did not exist. Files last written before `--since`
 are not even opened, and an identifier too common over a month may be worth following within an hour.
+
+## Following live logs
+
+`--follow` prints the report so far, then reads what is added to the files and goes on with the trail. New
+identifiers are followed as they show up, and each one is introduced once:
+
+```
+trail:         req_7f3a9c21 -> ord_58213377 -> pay_4c1e77ab02
+12:04:01.410  payments.log:31  ts=2026-12-23T12:04:01.410Z level=info payment=pay_4c1e77ab02 order=ord_58213377 ...
+```
+
+- **Delay:** the files are read four times a second. The last event of a file waits for one quiet turn, so that
+  a stack trace comes out whole. A line without a line break yet is not printed.
+- **Lines written out of order:** a new identifier is also searched for in the last 1 MB of every file (less with
+  more than 64 files), so a worker that logs before the request that started it is not missed. Those events are
+  printed late, with their own time.
+- **Shared identifiers:** what a finished log would show at once takes a few lines to find out here. Until
+  `user=42` has been seen with 4 requests it is followed; then hound says that it gave up on it, and on what
+  only it had led to.
+- **Rotation:** renamed files are read to their end, emptied ones from the start, and new files in a directory
+  are picked up. Files are not kept open, so rotation is never blocked. `app.log.1` turning up beside
+  `app.log` as a new file counts as a copy and is not read, which is said once.
+
+It does not go with `--until`, and `.gz` files are only part of the first report.
 
 ## What it reads
 
@@ -125,6 +150,8 @@ stops at the job and names what is `past --hops`. Add `--hops 7` to follow the p
 - Binary files, including `.zst`, `.xz` and archives such as `.tar.gz`, are skipped with a note.
 - An id found only in `.gz` files makes hound go over them more than once. It then keeps up to 256 MB of
   unpacked text in memory, and unpacks again what does not fit.
+- With `--follow`, lines written and removed between two turns are lost, as rotation by copying can do to any
+  reader. An identifier on more than 200 lines may give a slightly different trail than a run afterwards.
 - `BLOOD_THREADS` caps the workers.
 - A copy that lost its modification date can give syslog lines the wrong year, or hide a file from `--since`.
 - A scent that is itself a hub keeps all its lines in memory to sort them: 3.2 million matching lines

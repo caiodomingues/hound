@@ -19,6 +19,8 @@ pub enum Hound {
         since: Option<str>,
         @cli.Command(help: "Only up to this time")
         until: Option<str>,
+        @cli.Command(help: "Then keep reading what is added to the files, until Ctrl+C")
+        follow: bool,
         @cli.Command(help: "Print one JSON object per line")
         json: bool,
     },
@@ -28,23 +30,37 @@ pub enum Hound {
 /// `now` is the time `--since 2h` counts from, in nanoseconds.
 pub fn run(args: Vec<str>, now: i64) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
     try {
-        let .Track { scent, paths, hops, through, zone, since, until, json } = cli.parse<hound.Hound>(args)?
+        let .Track { scent, paths, hops, through, zone, since, until, follow, json } = cli.parse<hound.Hound>(args)?
         let z = hound.stamp.Zone.parse(zone)?
         let window = hound.stamp.Window.all()
         if since is .Some(s) { window.from = hound.stamp.moment(s, z, now)? }
+        if follow && until.is_some() {
+            std.sys.Stdio.eprintln("hound: --follow never ends, so it cannot go with --until")
+            return 2
+        }
         if until is .Some(u) { window.to = hound.stamp.moment(u, z, now)? }
         let allowed: Vec<hound.pivot.Pivot> = []
         for t in through { allowed.push(hound.pivot.of_scent(t)?) }
-        let t = hound.trail.track(hound.trail.Query {
+        let q = hound.trail.Query {
             scent: hound.pivot.of_scent(scent)?, paths: if paths.is_empty() { ["."] } else { paths.clone() },
             hops, through: allowed, zone: z, window,
-        })
+        }
+        let t = hound.trail.track(q)
         let failed = false
         for f in t.faults {
             std.sys.Stdio.eprintln("hound: ${f.path}: ${f.why}")
             if f.failed { failed = true }
         }
-        hound.report.write(t, z, if json { .JsonLines } else { .Text })?
+        let out = hound.report.Writer.new(z, if json { .JsonLines } else { .Text })
+        let is_read = out.write(t)?
+        if follow && is_read {
+            let some = t.found.len() > 0
+            let l = hound.live.Live.new(move q, move t)
+            std.sys.Stdio.eprintln("hound: following ${l.width()} files; Ctrl+C ends it")
+            if some && !json { std.sys.Stdio.write_out("\n")? }
+            hound.live.follow(mut l, mut out)?
+            return 0
+        }
         if failed { 2 } else if t.found.len() > 0 { 0 } else { 1 }
     } catch {
         std.sys.IoError { .. } => { std.sys.Stdio.eprintln("hound: cannot write the report"); 2 },

@@ -50,6 +50,9 @@ pub fn Source.new(fd: std.os.Fd, len: u64) -> hound.source.Source needs { std.sy
 /// Stored as the text itself, so that reading can start anywhere.
 pub fn Source.is_plain(s: hound.source.Source) -> bool { s.coding is .Plain }
 
+/// Written once and closed, so it never grows.
+pub fn Source.is_packed(s: hound.source.Source) -> bool { s.coding is .Gzip }
+
 /// Length of the text of a gzip source, by its last four bytes: that of the last member only, and modulo
 /// 4 GiB. Zero for the other codings.
 pub fn Source.unpacked_len(s: hound.source.Source, fd: std.os.Fd) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -64,6 +67,13 @@ pub fn Source.narrow(mut s: hound.source.Source, from: u64, to: u64) {
     s.at = from
     s.len = to
     s.ended = from >= to
+}
+
+/// Goes on reading at byte `from`, or the one before where a UTF-16 unit would be split. Not for gzip.
+pub fn Source.skip_to(mut s: hound.source.Source, from: u64) {
+    s.at = if s.coding is .Plain { from } else { std.num.max(2, from - from % 2) }
+    s.raw.clear()
+    s.ended = s.at >= s.len
 }
 
 /// True once every byte has been handed over.
