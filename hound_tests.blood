@@ -126,6 +126,21 @@ test "a user shared by many requests is refused even in a tiny log" {
     }
 }
 
+test "one who made many requests is not followed from what they touched once" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.MemFs } {
+        let admin = "550e8400-e29b-41d4-a716-446655440000"
+        let tag = "7c9e6679-7425-40de-944b-e07fc1f90ae7"
+        let text = "req=req_0000 PUT /tags/$tag user=$admin payment=pay_00a1 span=5bf92f3577b34da6\n"
+        for i in 1..=60 { text.push("req=req_${1000 + i} GET /me user=$admin\n") }
+        for i in 1..=50 { text.push("req=req_${2000 + i} GET /payments/pay_00a1\n") }
+        for i in 1..=60 { text.push("payment=pay_00a1 span=5bf92f3577b34${100 + i}\n") }
+        put("/logs/a.log", text)?
+        let t = hound.trail.track(query(tag)?)
+        assert fate(t, admin) == .Some(.Shared { lines: 61, rivals: 60, family: "req" })
+        assert fate(t, "pay_00a1") == .Some(.Followed { lines: 111 })
+    }
+}
+
 test "through overrules the hub rule" {
     provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.MemFs } {
         busy_user()?

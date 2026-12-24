@@ -14,11 +14,16 @@ pub struct Query {
 /// More lines than this and a pivot names a place, not a piece of work.
 pub const MAX_LINES: u64 = 200
 /// A pivot found through `req_8f2a` but also seen with more than this many other `req` is shared.
-pub const MAX_RIVALS: u64 = 3
+priv const MAX_RIVALS: u64 = 3
+/// A user found through a tag may never be seen with another tag, yet with hundreds of requests. The limit is
+/// higher than `MAX_RIVALS` because a page that polls one payment makes many requests about it, too.
+priv const MAX_COMPANY: u64 = 50
 /// Bounds memory: a pass holds at most this many pivots times `MAX_LINES` events.
 priv const MAX_FRONTIER: u64 = 256
 /// Keys that exist to tie many requests into one piece of work, so rivals prove nothing.
 priv const SPANNING_KEYS: [str; 5] = ["trace", "correlation", "transaction", "x_correlation", "traceparent"]
+/// Families with a new member on every line, so many of them prove nothing.
+priv const LINE_FAMILIES: [str; 8] = ["span", "parent_span", "event", "evt", "insert", "entry", "record", "log"]
 
 /// What became of a pivot. Reports match on this without a catch-all, so a new outcome cannot be
 /// added without being shown.
@@ -47,6 +52,8 @@ pub struct Step {
     /// Family of the parent as written on the event that showed this pivot. Empty when rivals
     /// cannot be counted.
     pub rival_family: str
+    /// Families of the other identifiers on that event.
+    pub company: Vec<str>
 }
 
 pub struct Found {
@@ -77,10 +84,12 @@ pub struct Lead {
     pub parent_pivot: Option<hound.pivot.Pivot>
     /// See `Step.rival_family`.
     pub rival_family: str
+    /// See `Step.company`.
+    pub company: Vec<str>
 }
 
 pub fn Lead.step(l: hound.trail.Lead, move fate: hound.trail.Fate) -> hound.trail.Step {
-    Step { pivot: l.pivot.clone(), label: l.pivot.show(), parent: l.parent, fate, rival_family: l.rival_family.clone() }
+    Step { pivot: l.pivot.clone(), label: l.pivot.show(), parent: l.parent, fate, rival_family: l.rival_family.clone(), company: [c.clone() for c in l.company] }
 }
 
 pub struct State {
@@ -163,7 +172,7 @@ pub fn State.new() -> hound.trail.State { State { steps: [], seen: Set.new(), pl
 priv fn walk(q: hound.trail.Query, files: [hound.logs.LogFile], mut books: Vec<Ledger>, count: u64) -> State needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
     let st = State.new()
     st.seen.insert(q.scent.clone())
-    let frontier: Vec<Lead> = [Lead { pivot: q.scent.clone(), parent: .None, parent_pivot: .None, rival_family: "" }]
+    let frontier: Vec<Lead> = [Lead { pivot: q.scent.clone(), parent: .None, parent_pivot: .None, rival_family: "", company: [] }]
     for hop in 0..=q.hops {
         if frontier.is_empty() || files.is_empty() { break }
         let pivots = [l.pivot.clone() for l in frontier]
@@ -326,26 +335,64 @@ priv fn settle(mut st: State, q: hound.trail.Query, frontier: [Lead], books: [Le
 }
 
 priv fn judge(q: hound.trail.Query, l: Lead, index: u64, books: [Ledger], a: Answer) -> hound.trail.Fate {
-    let lines = a.lines[index]
-    if trusted(q, l.pivot) { return if lines > MAX_LINES { .Wide { lines } } else { .Followed { lines } } }
-    if lines > MAX_LINES { return .Flood }
-    if l.rival_family.is_empty() { return .Followed { lines } }
-    let rivals: Set<hound.pivot.Pivot> = Set.new()
-    for s in a.sights {
-        let on = false
-        for m in books[s.ledger].events[s.event].by { if a.slots[s.ledger][m.pivot] == .Some(index) { on = true } }
-        if !on { continue }
-        add_rivals(books[s.ledger].events[s.event].event.text, l.rival_family, l.parent_pivot, mut rivals)
+    let rivals = hound.trail.Rivals.new()
+    if a.lines[index] <= MAX_LINES && !trusted(q, l.pivot) {
+        for s in a.sights {
+            let on = false
+            for m in books[s.ledger].events[s.event].by { if a.slots[s.ledger][m.pivot] == .Some(index) { on = true } }
+            if on { rivals.add(books[s.ledger].events[s.event].event.text, l.rival_family, l.company, l.parent_pivot) }
+        }
     }
-    if rivals.len() > MAX_RIVALS { .Shared { lines, rivals: rivals.len(), family: l.rival_family.clone() } } else { .Followed { lines } }
+    verdict(q, l.pivot, l.rival_family, l.company, a.lines[index], rivals)
 }
 
-/// Adds what `text` has of `family`, except `parent`.
-pub fn add_rivals(text: [u8], family: str, parent: Option<hound.pivot.Pivot>, mut rivals: Set<hound.pivot.Pivot>) {
-    for t in hound.pivot.tokens(text) {
-        let is_parent = if parent is .Some(p) { p.eq(t.pivot) } else { false }
-        if !is_parent && t.family.eq(family) { let _ = rivals.insert(t.pivot.clone()) }
+/// The hub rule. `rivals` may be empty for a pivot over the line limit, or a trusted one.
+pub fn verdict(q: hound.trail.Query, p: hound.pivot.Pivot, rival_family: str, company: [str], lines: u64, rivals: hound.trail.Rivals) -> hound.trail.Fate {
+    let over = lines > MAX_LINES
+    if trusted(q, p) { return if over { .Wide { lines } } else { .Followed { lines } } }
+    if over { return .Flood }
+    if rivals.near.len() > MAX_RIVALS { return .Shared { lines, rivals: rivals.near.len(), family: rival_family.clone() } }
+    for i in 0..rivals.far.len() {
+        // One of them is on the event that led here.
+        if rivals.far[i].len() > MAX_COMPANY + 1 { return .Shared { lines, rivals: rivals.far[i].len() - 1, family: company[i].clone() } }
     }
+    .Followed { lines }
+}
+
+/// What was seen beside a pivot.
+pub struct Rivals {
+    /// Of the family that led to it.
+    priv near: Set<hound.pivot.Pivot>
+    /// Parallel to `Step.company`, or shorter when nothing was added yet.
+    priv far: Vec<Set<hound.pivot.Pivot>>
+}
+
+pub fn Rivals.new() -> hound.trail.Rivals { Rivals { near: Set.new(), far: [] } }
+
+/// Adds the rivals on one event of the pivot. `parent`, which led to the pivot, is none.
+pub fn Rivals.add(mut r: hound.trail.Rivals, text: [u8], rival_family: str, company: [str], parent: Option<hound.pivot.Pivot>) {
+    if rival_family.is_empty() && company.is_empty() { return }
+    while r.far.len() < company.len() { r.far.push(Set.new()) }
+    for t in hound.pivot.tokens(text) {
+        if t.family.is_empty() { continue }
+        if t.family.eq(rival_family) {
+            let is_parent = if parent is .Some(p) { p.eq(t.pivot) } else { false }
+            if !is_parent { let _ = r.near.insert(t.pivot.clone()) }
+        }
+        for i in 0..company.len() { if t.family.eq(company[i]) { let _ = r.far[i].insert(t.pivot.clone()) } }
+    }
+}
+
+/// Families of the identifiers that tell pieces of work apart. Numbers are left out: `seq=1041` counts lines.
+priv fn families(toks: [hound.pivot.Token]) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in toks {
+        if t.weak.is_some() || t.family.is_empty() || !(t.pivot is .Value(_)) || out.contains(t.family) { continue }
+        let per_line = false
+        for f in LINE_FAMILIES { if f.eq(t.family) { per_line = true } }
+        if !per_line { out.push(t.family.clone()) }
+    }
+    out
 }
 
 /// Turns the tokens of one followed event into leads, or records why they are not.
@@ -353,6 +400,7 @@ pub fn gather(mut st: hound.trail.State, q: hound.trail.Query, text: [u8], sourc
     let toks = hound.pivot.tokens(text)
     let family = ""
     for t in toks { if t.pivot.eq(source) { family = t.family.clone() } }
+    let around = families(toks)
     for t in toks {
         if st.seen.contains(t.pivot) { continue }
         if t.weak is .Some(why) && !q.through.contains(t.pivot) {
@@ -367,7 +415,7 @@ pub fn gather(mut st: hound.trail.State, q: hound.trail.Query, text: [u8], sourc
         st.seen.insert(t.pivot.clone())
         let spanning = false
         for k in SPANNING_KEYS { if k.eq(t.key) { spanning = true } }
-        let lead = Lead { pivot: t.pivot.clone(), parent: .Some(step), parent_pivot: .Some(source.clone()), rival_family: if spanning { "" } else { family.clone() } }
+        let lead = Lead { pivot: t.pivot.clone(), parent: .Some(step), parent_pivot: .Some(source.clone()), rival_family: if spanning { "" } else { family.clone() }, company: if spanning { [] } else { [f.clone() for f in around if !f.eq(family) && !f.eq(t.family)] } }
         if next.len() >= MAX_FRONTIER { st.steps.push(lead.step(move .FrontierFull)) } else { next.push(lead) }
     }
 }

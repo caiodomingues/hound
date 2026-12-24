@@ -46,6 +46,12 @@ on file order. It is refused when it is on more than 200 lines, or appears besid
 the family that led to it. The second test does not depend on log size, so it works on a 30-line file.
 Keys such as `trace` skip it, because joining many requests is their purpose.
 
+**The family that led to a pivot is not enough.** A tag leads to the admin who set it, who is beside few tags but
+hundreds of requests, and 4 lines became 296. So a pivot is also judged by the other families on the line it was
+found on, with a limit of 50. That limit is a compromise: over three days of real logs the median user made 194
+requests, the median work order got 72 and the median quote 10. Only ids that identify themselves count, because
+`seq=1041` is new on every line, as are `span` and `event` ids.
+
 A pivot past the line limit is refused whatever its exact count, so the sweep drops it from the search
 at once. Without that, one `status=200` makes every line a candidate for the rest of the pass.
 
@@ -125,5 +131,7 @@ index from identifier hashes to events. The rescan was the base by both readings
 
 ## Open
 
+- The limit of 50 depends on the length of the log: a busy work order is refused over a week and followed
+  within an hour.
 - The limits 200 and 3 held up on 730 MB of logs from two small production servers: they refused users
   and content shared by many requests. Larger systems are untested.

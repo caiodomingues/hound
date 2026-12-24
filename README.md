@@ -62,7 +62,8 @@ Exit status: 0 found, 1 nothing found, 2 an input could not be read or an argume
 - **Not followed, listed as `mentioned`:** ids written as prose, such as `job 991`.
 - **Refused as shared:** an identifier on more than 200 lines, or seen beside more than 3 other
   identifiers of the kind that led to it. `user=42` appearing with many `req` is the usual case.
-  `trace` and `correlation` ids are exempt from the second rule.
+  So is one seen with more than 50 ids of another kind that was on the line it was found on: the user who set a
+  tag also made hundreds of other requests. `trace` and `correlation` ids are exempt from both.
 
 Everything not followed is printed with its reason. Unstamped lines belong to the event above them.
 

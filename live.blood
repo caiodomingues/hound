@@ -17,7 +17,7 @@ priv struct Watched {
     /// Index into `State.steps`.
     step: u64
     lines: u64
-    rivals: Set<hound.pivot.Pivot>
+    rivals: hound.trail.Rivals
 }
 
 @derive(Copy)
@@ -89,7 +89,7 @@ pub fn Live.new(move q: hound.trail.Query, move t: hound.trail.Trail) -> hound.l
     let l = Live { query: q, files, state: st, met: Map.new(), tails, watched: [], hunt: hound.pivot.Hunt.new([]), keep, told }
     for i in 0..l.state.steps.len() {
         l.met.insert(l.state.steps[i].pivot.clone(), Met { step: i, depth: depth(l.state.steps, i) })
-        if is_alive(l.state.steps[i].fate) { l.watched.push(Watched { step: i, lines: lines_of(l.state.steps[i].fate), rivals: Set.new() }) }
+        if is_alive(l.state.steps[i].fate) { l.watched.push(Watched { step: i, lines: lines_of(l.state.steps[i].fate), rivals: hound.trail.Rivals.new() }) }
     }
     l.aim()
     for f in t.found {
@@ -124,8 +124,8 @@ priv fn Live.aim(mut l: Live) { l.hunt = hound.pivot.Hunt.new([l.state.steps[w.s
 
 priv fn Live.count_rivals(mut l: Live, watched: u64, text: [u8]) {
     let s = l.state.steps[l.watched[watched].step]
-    if s.rival_family.is_empty() || hound.trail.trusted(l.query, s.pivot) { return }
-    hound.trail.add_rivals(text, s.rival_family, parent_pivot(l.state.steps, s), mut l.watched[watched].rivals)
+    if hound.trail.trusted(l.query, s.pivot) { return }
+    l.watched[watched].rivals.add(text, s.rival_family, s.company, parent_pivot(l.state.steps, s))
 }
 
 priv fn parent_pivot(steps: [hound.trail.Step], s: hound.trail.Step) -> Option<hound.pivot.Pivot> {
@@ -310,7 +310,7 @@ priv fn Live.judge_watched(mut l: Live, mut b: Batch) {
     let changed = false
     for w in l.watched {
         let s = l.state.steps[w.step]
-        let fate = verdict(l.query, s.pivot, s.rival_family, w.lines, w.rivals.len())
+        let fate = hound.trail.verdict(l.query, s.pivot, s.rival_family, s.company, w.lines, w.rivals)
         if !same_kind(s.fate, fate) {
             b.steps.push(w.step)
             changed = true
@@ -344,14 +344,6 @@ priv fn Live.cut_loose(mut l: Live, mut b: Batch) {
 
 priv fn same_kind(a: hound.trail.Fate, b: hound.trail.Fate) -> bool {
     (a is .Followed { .. } && b is .Followed { .. }) || (a is .Wide { .. } && b is .Wide { .. })
-}
-
-/// The hub rule of `hound.trail`, on counts.
-priv fn verdict(q: hound.trail.Query, p: hound.pivot.Pivot, family: str, lines: u64, rivals: u64) -> hound.trail.Fate {
-    let over = lines > hound.trail.MAX_LINES
-    if hound.trail.trusted(q, p) { return if over { .Wide { lines } } else { .Followed { lines } } }
-    if over { return .Flood }
-    if rivals > hound.trail.MAX_RIVALS { .Shared { lines, rivals, family: family.clone() } } else { .Followed { lines } }
 }
 
 /// Adds to the batch the events of `sights` that are still on the trail and were not shown yet. Returns
@@ -468,7 +460,7 @@ priv fn Live.follow(mut l: Live, move leads: Vec<hound.trail.Lead>, ends: [u64],
     for w in move std.mem.replace(mut l.watched, []) { if !placed.contains(w.step) { others.push(w) } }
     l.watched = others
     let base = l.watched.len()
-    for i in 0..near.len() { l.watched.push(Watched { step: placed[i], lines: lines[i], rivals: Set.new() }) }
+    for i in 0..near.len() { l.watched.push(Watched { step: placed[i], lines: lines[i], rivals: hound.trail.Rivals.new() }) }
     for s in mut sights {
         for m in s.caught.by { if lines[m.pivot] <= hound.trail.MAX_LINES { l.count_rivals(base + m.pivot, s.caught.event.text) } }
         for k in 0..s.caught.by.len() { s.caught.by[k].pivot = placed[s.caught.by[k].pivot] }
@@ -476,7 +468,7 @@ priv fn Live.follow(mut l: Live, move leads: Vec<hound.trail.Lead>, ends: [u64],
     let new: Vec<Watched> = []
     for i in base..l.watched.len() {
         let s = l.state.steps[l.watched[i].step]
-        l.state.steps[l.watched[i].step].fate = verdict(l.query, s.pivot, s.rival_family, l.watched[i].lines, l.watched[i].rivals.len())
+        l.state.steps[l.watched[i].step].fate = hound.trail.verdict(l.query, s.pivot, s.rival_family, s.company, l.watched[i].lines, l.watched[i].rivals)
     }
     for w in move std.mem.replace(mut l.watched, []) { if is_alive(l.state.steps[w.step].fate) { new.push(w) } }
     l.watched = new
