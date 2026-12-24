@@ -11,6 +11,7 @@ identifiers to follow, and showing the user what was not followed.
 | Module | Owns |
 |---|---|
 | `pivot` | what an identifier is, its boundaries, and which are worth following |
+| `skip` | search for many long needles at once |
 | `stamp` | timestamp formats and zones |
 | `source` | how a file is stored: plain, gzip or UTF-16 |
 | `logs` | files, chunks, line numbers, and which lines form one event |
@@ -25,6 +26,11 @@ by the previous hop. H hops cost at most H+1 passes. Memory follows the trail, n
 **Pivot equality is the join.** `Value` identifies itself, so its key is ignored. `Keyed` needs its key,
 reduced to a stem. Search engines only propose offsets; `Hunt.next` decides boundaries and keys with the
 same code that extracts tokens. A property test holds the two together.
+
+**A wide trail skips.** A hop may search for 256 pivots. SIMD takes 64, and Aho-Corasick beyond that reads
+byte by byte. Ids are long, so `skip` looks at the end of a window as long as the shortest needle and mostly
+moves on by that length: 200 UUIDs in 668 MB took 0.8 s of processor time instead of 7.8. One short needle
+would shrink the window for all, so short ones are searched for apart, in strides of 4 KB.
 
 **Hub rule.** A new pivot is judged after the pass that searches for it, so the verdict does not depend
 on file order. It is refused when it is on more than 200 lines, or appears beside more than 3 rivals of
@@ -87,6 +93,9 @@ index from identifier hashes to events. The rescan was the base by both readings
   own estimate a 5 GB log exceeds its 1 GiB budget and needs rereads anyway.
 - **Hub limit as a share of events.** It follows a user with 40 events in a 1,000-event log, and refuses a
   real job in a 40-line one.
+- **Guessing the next hops.** Following the trail first through the lines written within a minute of the scent,
+  then asking for all it met in one pass, halved a seven-hop trail in made-up logs. On real ones the total got
+  no better, because trails widen or go on for longer, and a wrong guess cost up to 40% more processor time.
 - **Running `bgrep`.** It finds matching lines. hound needs events, identity and counts per pivot. It reuses
   the `regex` and `walk` packages under it instead.
 

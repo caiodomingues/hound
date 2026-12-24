@@ -85,3 +85,43 @@ test "every token found is found again by a hunt" (seed: u64, mut random: std.Ta
         assert h.next(line, mut at).is_some()
     }
 }
+
+test "skipping finds the leftmost needle, as comparing at every offset does" (seed: u64, mut random: std.Tape) {
+    let letters = ["a", "b", "-"]
+    let shortest = 4 + random.pick(8)
+    let needles: Vec<str> = []
+    for _ in 0..1 + random.pick(6) {
+        let n = ""
+        for _ in 0..shortest + random.pick(4) { n.push(letters[random.pick(3)]) }
+        needles.push(n)
+    }
+    let text = ""
+    for _ in 0..random.pick(12) { text.push(if random.pick(3) == 0 { needles[random.pick(needles.len())] } else { letters[random.pick(3)] }) }
+    let made = hound.skip.Skip.new(needles)
+    assert made.is_some()
+    let .Some(s) = made else { return }
+    for at in 0..=text.len() {
+        let want = text.len()
+        for n in needles { want = std.num.min(want, std.bytes.find(text, at, text.len(), n)) }
+        assert s.find(text, at).unwrap_or(text.len()) == want
+    }
+    needles.push("a-b")
+    assert hound.skip.Skip.new(needles).is_none()
+}
+
+test "a hunt over hundreds of pivots, short and long, finds each" {
+    let pivots: Vec<hound.pivot.Pivot> = []
+    let line = ""
+    for i in 0..200u64 {
+        let text = if i % 2 == 0 { "${i}a1f0c-41a9-4f36-9e1b-8a27c3f0d${100 + i}" } else { "k${i}_${1000 + i}" }
+        line.push("$text ")
+        pivots.push(.Value { text })
+    }
+    for some in [pivots.clone(), [pivots[2 * i].clone() for i in 0..50], [pivots[2 * i + 1].clone() for i in 0..70]] {
+        let h = hound.pivot.Hunt.new(some.clone())
+        let at: u64 = 0
+        let got: Vec<u64> = []
+        while h.next(line, mut at) is .Some(hit) { for p in hit.pivots { got.push(p) } }
+        assert got == [i for i in 0..some.len()]
+    }
+}

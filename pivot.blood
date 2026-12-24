@@ -368,14 +368,26 @@ pub struct Hunt {
     /// Parallel to `pivots`.
     priv needles: Vec<str>
     priv engine: hound.pivot.Engine
+    /// For the needles that are not in `engine`; they would slow it down.
+    priv other: Option<hound.pivot.Engine>
+    /// Length of the longest needle.
+    priv longest: u64
 }
+
+/// SIMD takes up to 64 needles. From `CROWD` on, skipping is faster if all of them are `LONG`.
+priv const CROWD: u64 = 40
+priv const LONG: u64 = 24
+/// How much text to search with one engine before asking the other.
+priv const STRIDE: u64 = 4096
 
 /// Finds the leftmost offset where some needle starts.
 priv enum Engine {
-    One
+    One { needle: str }
     /// SIMD, for 2 to 64 distinct needles.
     Few { teddy: regex.Teddy }
-    Many { aho: regex.AhoCorasick }
+    Many { skip: hound.skip.Skip }
+    /// For needles too short to skip by, and those that all start alike.
+    Alike { aho: regex.AhoCorasick }
 }
 
 pub struct Hit {
@@ -417,11 +429,51 @@ priv fn build(move pivots: Vec<hound.pivot.Pivot>, move ids: Vec<u64>) -> hound.
         if !distinct.contains(n) { distinct.push(n.clone()) }
         needles.push(n)
     }
-    let engine: Engine = match regex.Teddy.from_strs(distinct, false) {
-        .Some(teddy) => .Few { teddy },
-        .None => match regex.aho_build(distinct) { .Some(aho) => .Many { aho }, .None => .One },
+    let longest: u64 = 0
+    for n in distinct { longest = std.num.max(longest, n.len()) }
+    let long = [n.clone() for n in distinct if n.len() >= LONG]
+    if long.len() >= CROWD { if hound.skip.Skip.new(long) is .Some(skip) {
+        let rest = [n.clone() for n in distinct if n.len() < LONG]
+        return Hunt { pivots, ids, needles, engine: .Many { skip }, other: if rest.is_empty() { .None } else { .Some(choose(rest)) }, longest }
+    } }
+    Hunt { pivots, ids, needles, engine: choose(distinct), other: .None, longest }
+}
+
+priv fn choose(needles: Vec<str>) -> Engine {
+    if needles.is_empty() { return .One { needle: "" } }
+    if needles.len() == 1 { return .One { needle: needles[0].clone() } }
+    if regex.Teddy.from_strs(needles, false) is .Some(teddy) { return .Few { teddy } }
+    // Aho-Corasick jumps to the first byte they share, and is several times slower when they share none.
+    let alike = true
+    for n in needles { if n.byte(0) != needles[0].byte(0) { alike = false } }
+    if !alike { if hound.skip.Skip.new(needles) is .Some(skip) { return .Many { skip } } }
+    match regex.aho_build(needles) { .Some(aho) => .Alike { aho }, .None => .One { needle: needles[0].clone() } }
+}
+
+/// The leftmost offset from `at` on where a needle of `e` starts, or the end of `data`.
+priv fn Engine.find(e: Engine, data: [u8], at: u64) -> u64 {
+    let n = data.len()
+    match e {
+        .One { needle } => std.bytes.find(data, at, n, needle),
+        .Few { teddy } => match teddy.find_at(data, at) { .Some(m) => m.lo, .None => n },
+        .Many { skip } => match skip.find(data, at) { .Some(lo) => lo, .None => n },
+        .Alike { aho } => match aho.find_bytes_at(data, at) { .Some(s) => s.lo, .None => n },
     }
-    Hunt { pivots, ids, needles, engine }
+}
+
+/// The leftmost offset from `at` on where any needle starts, or the end of `data`.
+priv fn propose(h: hound.pivot.Hunt, data: [u8], at: u64) -> u64 {
+    let .Some(other) = h.other else { return h.engine.find(data, at) }
+    let from = at
+    // In strides, so that what one engine finds far ahead is not searched for again at every hit of the other.
+    while from < data.len() {
+        let stop = std.num.min(from + STRIDE, data.len())
+        let near = data[0..std.num.min(stop + h.longest, data.len())]
+        let lo = std.num.min(h.engine.find(near, from), other.find(near, from))
+        if lo < stop { return lo }
+        from = stop
+    }
+    data.len()
 }
 
 /// The next place in `data` carrying a pivot; `at` moves past its first byte, or to the end.
@@ -432,15 +484,12 @@ pub fn Hunt.next(h: hound.pivot.Hunt, data: [u8], mut at: u64) -> Option<hound.p
     let n = data.len()
     if h.is_empty() { at = n }
     while at < n {
-        let lo = match h.engine {
-            .One => std.bytes.find(data, at, n, h.needles[0]),
-            .Few { teddy } => match teddy.find_at(data, at) { .Some(m) => m.lo, .None => n },
-            .Many { aho } => match aho.find_bytes_at(data, at) { .Some(s) => s.lo, .None => n },
-        }
+        let lo = propose(h, data, at)
         if lo >= n { break }
         at = lo + 1
         let found: Vec<u64> = []
         for i in 0..h.needles.len() {
+            if h.needles[i].byte(0) != data[lo] { continue }
             let hi = lo + h.needles[i].len()
             if hi <= n && data[lo..hi].eq(h.needles[i]) && is_whole(data, lo, hi) && named_right(h.pivots[i], data, lo) { found.push(h.ids[i]) }
         }

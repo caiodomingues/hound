@@ -1,0 +1,67 @@
+/// Search for many needles at once that skips most of the text (Wu and Manber's algorithm).
+namespace hound.skip
+
+/// Slots of the tables, a power of two: small enough for the second level cache.
+priv const SLOTS: u64 = 65_536
+
+/// Looks at the last bytes of a window as long as the shortest needle. Mostly no needle has them, and the
+/// window moves past them, so long needles are found faster than short ones.
+pub struct Skip {
+    priv needles: Vec<str>
+    /// Length of the window.
+    priv width: u64
+    /// Bits of the four loaded that are not part of the block looked at.
+    priv unused: u32
+    /// Per slot, how far the window can move; 0 when a needle may start where the window does.
+    priv moves: Vec<u8>
+    /// Per slot with a 0 in `moves`, 1 + the index of the first needle to compare; the others follow in `after`.
+    priv first: Vec<u16>
+    priv after: Vec<u16>
+}
+
+/// `.None` when a needle is shorter than four bytes, or there are none or too many.
+pub fn Skip.new(needles: [str]) -> Option<hound.skip.Skip> {
+    if needles.is_empty() || needles.len() >= 65_535 { return .None }
+    let width: u64 = 255
+    for n in needles { width = std.num.min(width, n.len()) }
+    if width < 4 { return .None }
+    // Longer blocks are rarer, but shorten the moves of a small window.
+    let block: u64 = if width < 8 { 3 } else { 4 }
+    let unused: u32 = if width < 8 { 8 } else { 0 }
+    let s = Skip { needles: [n.clone() for n in needles], width, unused, moves: Vec.filled(SLOTS, (width - block + 1).to_u8()), first: Vec.filled(SLOTS, 0), after: [0 for _ in needles] }
+    for i in 0..needles.len() {
+        let n: [u8] = needles[i]
+        for end in block..=width {
+            let slot = if end >= 4 { slot_of(std.bytes.load_u32_le(n, end - 4) >> unused) } else { slot_of(n[0].to_u32() | n[1].to_u32() << 8 | n[2].to_u32() << 16) }
+            s.moves[slot] = std.num.min(s.moves[slot], (width - end).to_u8())
+            if end == width {
+                s.after[i] = s.first[slot]
+                s.first[slot] = (i + 1).to_u16()
+            }
+        }
+    }
+    .Some(s)
+}
+
+priv fn slot_of(block: u32) -> u64 { (block.to_u64() * 2_654_435_761 >> 16) & (SLOTS - 1) }
+
+/// The leftmost offset from `at` on where a needle starts.
+pub fn Skip.find(s: hound.skip.Skip, data: [u8], at: u64) -> Option<u64> {
+    let end = at + s.width
+    while end <= data.len() {
+        let slot = slot_of(std.bytes.load_u32_le(data, end - 4) >> s.unused)
+        let move_by = s.moves[slot].to_u64()
+        if move_by > 0 {
+            end += move_by
+            continue
+        }
+        let lo = end - s.width
+        let i = s.first[slot].to_u64()
+        while i > 0 {
+            if std.bytes.starts_with(data[lo..], s.needles[i - 1]) { return .Some(lo) }
+            i = s.after[i - 1].to_u64()
+        }
+        end += 1
+    }
+    .None
+}

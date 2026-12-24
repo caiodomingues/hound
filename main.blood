@@ -1,7 +1,7 @@
 namespace hound
 
 @derive(cli.Command)
-@cli.Command(name: "hound", version: "0.1.1")
+@cli.Command(name: "hound", version: "0.1.2")
 pub enum Hound {
     @cli.Command(help: "Follow a scent through log files and print one timeline")
     Track {
