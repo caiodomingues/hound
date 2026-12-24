@@ -41,7 +41,7 @@ pub fn Recall.read(mut r: hound.recall.Recall, files: [hound.logs.LogFile], note
         let why = try { if r.read_file(f, notes, order[from..next], mut events)? { "" } else { "changed while hound was reading it" } } catch {
             std.sys.IoError { kind, .. } => hound.logs.why_failed(kind),
         }
-        let fault = hound.logs.Fault { path: f.path.clone(), why, failed: true }
+        let fault = hound.logs.Fault { path: f.title.clone(), why, failed: true }
         if !fault.why.is_empty() && !faults.contains(fault) { faults.push(fault) }
     }
     events

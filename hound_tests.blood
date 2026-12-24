@@ -3,7 +3,7 @@ namespace hound.hound_tests
 /// 2026-12-23T12:05:00Z
 const NOW: i64 = 1_798_027_500_000_000_000
 
-fn run(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } { hound.run(args, NOW) }
+fn run(args: Vec<str>) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } { provide { std.sys.Process.Test } { hound.run(args, NOW, "/tmp") } }
 
 fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all("/logs")?

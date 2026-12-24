@@ -10,7 +10,12 @@ pub struct Zone { priv east_s: i64 }
 /// What a line's time may leave unsaid. `written` is when the file was last written, in nanoseconds:
 /// syslog names no year, and no line is later than its file.
 @derive(Copy)
-pub struct Context { pub zone: hound.stamp.Zone, pub written: i64 }
+pub struct Context {
+    pub zone: hound.stamp.Zone
+    pub written: i64
+    /// Lines are those of `docker logs --timestamps`: a time, a space and what the program wrote.
+    pub docker: bool = false
+}
 
 /// Both ends included, in nanoseconds.
 @derive(Copy)
@@ -199,6 +204,13 @@ priv fn continues(message: [u8]) -> bool {
     c == ' ' || c == '}' || c == ']' || c == ')' || std.bytes.starts_with(message, "\\t") || std.bytes.starts_with(message, "\\n") || std.bytes.starts_with(message, "Caused by: ")
 }
 
+/// What follows the time that `docker logs --timestamps` puts before each line. All of a line without one.
+pub fn message(line: [u8]) -> [u8] {
+    let end = std.num.min(WINDOW, line.len())
+    let space = std.bytes.find_byte(line, 0, end, ' ')
+    if space < end && space >= 20 && line[10] == 'T' && line[space - 1] == 'Z' { line[space + 1..] } else { line }
+}
+
 /// Docker writes the time last, and the message before it may be long. Quotes inside a JSON string are
 /// escaped, so `,"time":"` can only be the field.
 priv fn docker_time(line: [u8], assumed: hound.stamp.Context) -> Option<hound.stamp.Stamp> {
@@ -231,6 +243,10 @@ priv fn in_json(line: [u8], assumed: hound.stamp.Context) -> Option<hound.stamp.
 /// Indented lines never start an event: a date inside a stack trace is not a new event. Docker
 /// stamps every line of one, so there the message decides.
 pub fn read(line: [u8], assumed: hound.stamp.Context) -> Option<hound.stamp.Stamp> {
+    if assumed.docker {
+        let m = message(line)
+        return if m.is_empty() || m[0] == '\t' || m[0] == '\r' || continues(m) { .None } else { iso_at(line, 0, assumed) }
+    }
     if line.is_empty() || line[0] == ' ' || line[0] == '\t' { return .None }
     if line[0] == '{' {
         if std.bytes.starts_with(line, DOCKER) {

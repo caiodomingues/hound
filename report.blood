@@ -169,7 +169,8 @@ priv fn push_printable(mut out: std.bytes.Bytes, line: [u8]) {
 }
 
 /// What the program printed, when `line` is Docker's wrapping of it.
-priv fn unwrapped(line: [u8]) -> Option<str> {
+priv fn unwrapped(line: [u8], docker: bool) -> Option<str> {
+    if docker { return .Some(std.text.from_utf8_lossy(hound.stamp.message(line))) }
     if !std.bytes.starts_with(line, hound.stamp.DOCKER) { return .None }
     let message = try { std.json.Cursor.new(line).field("log")?.as_str()? } catch { std.json.Bad { .. } => { return .None } }
     .Some(message.trim_end())
@@ -200,7 +201,7 @@ priv fn push_event(mut out: std.bytes.Bytes, files: [hound.logs.LogFile], steps:
         let start = pos
         let end = std.bytes.next_line(text, mut pos)
         if !first { pad(mut out, indent) }
-        if unwrapped(text[start..end]) is .Some(message) { push_printable(mut out, message) } else { push_printable(mut out, text[start..end]) }
+        if unwrapped(text[start..end], files[f.event.file].docker) is .Some(message) { push_printable(mut out, message) } else { push_printable(mut out, text[start..end]) }
         if first && f.via > 0 { out.push_str("  (via ${steps[f.via].label})") }
         out.push_byte('\n')
         first = false

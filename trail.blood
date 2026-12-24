@@ -4,6 +4,8 @@ namespace hound.trail
 pub struct Query {
     pub scent: hound.pivot.Pivot
     pub paths: Vec<str>
+    /// Read as well as `paths`.
+    pub copies: Vec<hound.remote.Copy> = []
     pub hops: u64
     /// Followed whenever the trail meets them, whatever the rules say.
     pub through: Vec<hound.pivot.Pivot>
@@ -152,7 +154,7 @@ priv fn Answer.pivots(a: Answer, ledger: u64, marks: [hound.logs.Mark]) -> Vec<u
 pub fn Trail.is_empty(t: hound.trail.Trail) -> bool { t.found.is_empty() && t.notes.is_empty() }
 
 pub fn track(q: hound.trail.Query) -> hound.trail.Trail needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
-    let logs = hound.logs.find(q.paths, q.window)
+    let logs = hound.logs.find(q.paths, q.window, q.copies)
     let books: Vec<Ledger> = [open_ledger(logs.files, .Plain), open_ledger(logs.files, .Packed)]
     // Unpacking is slow, and so is keeping what was unpacked. A trail through the plain files alone
     // tells most of what the full one will ask, and one pass over the packed files can answer all of it.

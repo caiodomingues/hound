@@ -47,6 +47,8 @@ hound track req_8f2a ./logs --since 2h           # or 90m, 3d, 2026-12-23, 2026-
 hound track req_8f2a ./logs --zone -03:00       # for times without a zone, and for display
 hound track req_8f2a ./logs --follow            # then keep reading what is added, until Ctrl+C
 hound track req_8f2a ./logs --json              # one JSON object per line, times in UTC
+hound track req_8f2a docker:api docker:worker   # containers; docker: alone is all of them
+hound track req_8f2a ssh://web1/var/log ssh://web1/docker:api ./logs   # other machines, in one timeline
 ```
 
 Exit status: 0 found, 1 nothing found, 2 an input could not be read or an argument is wrong.
@@ -94,6 +96,29 @@ trail:         req_7f3a9c21 -> ord_58213377 -> pay_4c1e77ab02
   `app.log` as a new file counts as a copy and is not read, which is said once.
 
 It does not go with `--until`, and `.gz` files are only part of the first report.
+
+## Docker and other machines
+
+| Source | Reads |
+| --- | --- |
+| `docker:api` | the log of the container `api`, whatever Docker stores it as |
+| `docker:` | the logs of all containers, stopped ones too |
+| `ssh://host/var/log` | a file or directory on another machine; `ssh://user@host:2222/path` works too |
+| `ssh://host/docker:api`, `ssh://host/docker:` | containers there |
+
+hound copies the logs into a private temporary folder, searches them like any other file and deletes the copy.
+On the other machine it only runs commands that read, and nothing has to be installed there. Use `--since`
+when the logs are large: older files are not copied, and Docker sends only the lines from then on. Three days of
+logs copied in seconds; a whole `/var/log` of 324 MB took 10.
+
+- **Login:** hound uses your `ssh` and its configuration, and never asks for a password, so the host needs a key.
+- **One connection per machine:** firewalls such as `ufw limit` block an address after a few in a row. When your
+  `docker` command itself talks to a machine over SSH, `docker:api` goes over that same connection.
+- **Left out of directories:** systemd journals (`*.journal`) and login records (`wtmp`, `btmp`, `lastlog`).
+- **What fails is said**, such as a file you may not read. The rest is still searched, and the exit status is 2.
+- `--follow` does not work with these yet.
+
+A local file that is really called `docker:api` is `./docker:api`.
 
 ## What it reads
 
@@ -163,6 +188,8 @@ stops at the job and names what is `past --hops`. Add `--hops 7` to follow the p
   (326 MiB) took 150 to 250 MB and 3 to 6 s. Their text is read from the files a second time, and if a file was
   replaced meanwhile, hound says so and exits with 2. A hub let in by `--through` still keeps its text in memory.
 - An event shows at most 16 KiB of text.
+- Copies of remote logs need room in the temporary folder (`TMPDIR` or `TEMP`), up to twice their size while they are
+  unpacked. After Ctrl+C the copy stays there until the next run that reads `docker:` or `ssh://`.
 - `req=17` and `request_id=17` are different keys.
 - Process ids are only unique on one machine, and get used again: `sshd=812` joins two machines' logs if both are
   given.

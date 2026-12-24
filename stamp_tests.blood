@@ -88,6 +88,16 @@ test "clock and day agree with the standard library" (seed: u64) {
     }
 }
 
+test "docker logs --timestamps: the time is Docker's and the message decides what it belongs to" {
+    let c = hound.stamp.Context { zone: hound.stamp.Zone.parse("-03:00")?, written: WRITTEN, docker: true }
+    for m in ["start", "2020-01-01 00:00:00 older", "{\"a\":1}"] {
+        let .Some(s) = hound.stamp.read("2026-12-23T12:04:01.120000009Z $m", c) else { fail std.Malformed { at: 0 } }
+        assert s.zoned && s.ns % 1_000_000_000 == 120_000_009
+        assert hound.stamp.day(s, c.zone) == "2026-12-23"
+    }
+    for m in ["", "  at x", "\tat x", "}", "Caused by: y"] { assert hound.stamp.read("2026-12-23T12:04:01.120000009Z $m", c).is_none() }
+}
+
 test "clock shows the display zone" {
     let z = hound.stamp.Zone.parse("-03:00")?
     let .Some(s) = hound.stamp.read("2026-12-23T01:04:01.120Z x y z", ctx(z)) else { fail std.Malformed { at: 0 } }

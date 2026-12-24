@@ -7,7 +7,7 @@ pub enum Hound {
     Track {
         @cli.Command(positional: true, help: "Request id, e-mail, IP, key=value or any literal")
         scent: str,
-        @cli.Command(positional: true, help: "Log files or directories (default: the current one)")
+        @cli.Command(positional: true, help: "Log files or directories (default: the current one), docker:NAME, ssh://HOST/PATH or ssh://HOST/docker:NAME")
         paths: Vec<str>,
         @cli.Command(help: "How many identifiers away from the scent to go", default: "2")
         hops: u64,
@@ -27,8 +27,8 @@ pub enum Hound {
 }
 
 /// Grep's convention: 0 found, 1 nothing found, 2 when an input could not be read or was misused.
-/// `now` is the time `--since 2h` counts from, in nanoseconds.
-pub fn run(args: Vec<str>, now: i64) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+/// `now` is the time `--since 2h` counts from, in nanoseconds. `temp` is where copies of remote logs go.
+pub fn run(args: Vec<str>, now: i64, temp: str) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
     try {
         let .Track { scent, paths, hops, through, zone, since, until, follow, json } = cli.parse<hound.Hound>(args)?
         let z = hound.stamp.Zone.parse(zone)?
@@ -41,13 +41,35 @@ pub fn run(args: Vec<str>, now: i64) -> u8 needs { std.sys.Clock, std.sys.Fs, st
         if until is .Some(u) { window.to = hound.stamp.moment(u, z, now)? }
         let allowed: Vec<hound.pivot.Pivot> = []
         for t in through { allowed.push(hound.pivot.of_scent(t)?) }
-        let q = hound.trail.Query {
-            scent: hound.pivot.of_scent(scent)?, paths: if paths.is_empty() { ["."] } else { paths.clone() },
-            hops, through: allowed, zone: z, window,
+        let local: Vec<str> = if paths.is_empty() { ["."] } else { [] }
+        let places: Vec<hound.remote.Place> = []
+        for p in paths { if hound.remote.parse(p)? is .Some(r) { places.push(r) } else { local.push(p.clone()) } }
+        if follow && places.len() > 0 {
+            std.sys.Stdio.eprintln("hound: --follow reads only files on this machine, not docker: or ssh://")
+            return 2
+        }
+        let q = hound.trail.Query { scent: hound.pivot.of_scent(scent)?, paths: local, hops, through: allowed, zone: z, window }
+        let folder: Option<str> = .None
+        defer { if folder is .Some(f) { hound.remote.discard(f) } }
+        let faults: Vec<hound.logs.Fault> = []
+        if places.len() > 0 {
+            hound.remote.sweep(temp)
+            let at = try { hound.remote.folder(temp, now)? } catch {
+                std.sys.IoError { kind, .. } => {
+                    std.sys.Stdio.eprintln("hound: no folder for copies in $temp: ${hound.logs.why_failed(kind)}")
+                    return 2
+                },
+            }
+            folder = .Some(at.clone())
+            std.sys.Stdio.eprintln("hound: copying ${std.text.join([p.show() for p in places], ", ")}")
+            let c = hound.remote.copy(places, at, window, now)
+            q.copies = move c.made
+            faults = move c.faults
         }
         let t = hound.trail.track(q)
+        for f in t.faults { faults.push(f.clone()) }
         let failed = false
-        for f in t.faults {
+        for f in faults {
             std.sys.Stdio.eprintln("hound: ${f.path}: ${f.why}")
             if f.failed { failed = true }
         }
@@ -71,11 +93,17 @@ pub fn run(args: Vec<str>, now: i64) -> u8 needs { std.sys.Clock, std.sys.Fs, st
         std.sys.IoError { .. } => { std.sys.Stdio.eprintln("hound: cannot write the report"); 2 },
         hound.stamp.BadZone { text } => { std.sys.Stdio.eprintln("hound: bad --zone '$text', want +HH:MM"); 2 },
         hound.stamp.BadMoment { text } => { std.sys.Stdio.eprintln("hound: bad time '$text', want 90m, 2h, 3d, 2026-12-23 or 2026-12-23T12:04"); 2 },
+        hound.remote.BadPlace { why } => { std.sys.Stdio.eprintln("hound: $why"); 2 },
         hound.pivot.BadScent { why } => { std.sys.Stdio.eprintln("hound: $why"); 2 },
         u => cli.report(u),
     }
 }
 
-pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
-    provide { std.tasks.Tasks = std.tasks.PoolTasks } { run(std.os.args(), std.sys.Clock.wall().ns) }
+priv fn temp() -> str needs { std.sys.Env } {
+    for name in ["TMPDIR", "TEMP", "TMP"] { if std.sys.Env.var(name) is .Some(v) { if !v.is_empty() { return v.replace("\\", "/") } } }
+    if std.os.target() is .Windows { "C:/Windows/Temp" } else { "/tmp" }
+}
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } { run(std.os.args(), std.sys.Clock.wall().ns, temp()) }
 }

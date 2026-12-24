@@ -1,0 +1,185 @@
+namespace hound.remote_tests
+
+/// 2026-12-23T12:05:00Z
+const NOW: i64 = 1_798_027_500_000_000_000
+
+const API: str = "2026-12-23T12:00:00.1Z {\"requestId\":\"req_8f2a\",\"orderId\":\"ord_58213377\"}\n2026-12-23T12:00:01.2Z Error: ord_58213377 failed\n2026-12-23T12:00:01.3Z     at pay.js:1\n2026-12-23T12:00:01.4Z \n2026-12-23T12:00:02Z req_77bb\n"
+
+const MARK: str = "hound-part-42-1798027500000000000"
+
+fn gzip(text: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let _ = std.compress.gzip.compress_level_into(text, 6, mut out)
+    out
+}
+
+/// What the other machine does with one job of a script: standard output, then standard error.
+fn answer(i: u64, job: str) -> (str, str) {
+    if job.contains("docker ps") { return ("\n$MARK $i web\n${API}\n$MARK $i api\n${API}", "") }
+    if job.contains("find -H") { return ("\n$MARK $i\nan archive", "tar: ./app.log: file changed as we read it\ntar: ./secret: Cannot open: Permission denied\n") }
+    if job.contains("gone") { return ("", "Error response from daemon: No such container: gone\n") }
+    ("\n$MARK $i api\n${API}", "")
+}
+
+/// Stands for `docker`, `ssh` and `tar`. Writes down what it was asked to run. `docker` talks to `engine`.
+layer Machines(engine: str): std.sys.Process needs { std.sys.Fs } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let line = "${cmd.program} ${std.text.join(cmd.args, " ")}"
+        let h = std.hash.WyHash.new(0)
+        h.update(line)
+        std.sys.Fs.make_dir_all("/ran")?
+        std.sys.write_text("/ran/${h.finish()}", line)?
+        let out: Vec<u8> = []
+        let err = ""
+        let code: u8 = 0
+        if line.starts_with("docker context") {
+            out.push_bytes("$engine\n")
+        } else if line.starts_with("docker ps") {
+            out.push_bytes("web\napi\n")
+        } else if line.starts_with("tar") {
+            std.sys.write_text("${cmd.cwd}/app.log", "2026-12-23 12:00:03 ord_58213377 shipped\n")?
+        } else if line.contains(" down ") {
+            err = "ssh: connect to host down port 22: Connection refused\r\n"
+            code = 255
+        } else if line.starts_with("ssh") {
+            let text = ""
+            err = "profile says hello\n"
+            for i in 0..9 {
+                let from = std.bytes.find(line, 0, line.len(), "$MARK $i'")
+                if from == line.len() { break }
+                let a = answer(i, line[from..std.bytes.find(line, 0, line.len(), "$MARK ${i + 1}'")])
+                text.push(a.0)
+                err.push("$MARK $i\n${a.1}")
+            }
+            out = gzip(text)
+        } else if line.contains("gone") {
+            err = "Error response from daemon: No such container: gone\n"
+            code = 1
+        } else if line.contains("--timestamps") {
+            out.push_bytes(API)
+        }
+        if cmd.stdout is .File { path, .. } {
+            std.sys.Fs.write(path, out)?
+            out = []
+        }
+        std.sys.Output { status: .Code { code }, stdout: std.text.from_utf8_lossy(out), stderr: err }
+    }
+    fn self_path() -> str fails { std.sys.IoError } { "" }
+    fn pid() -> u32 { 42 }
+    fn kill(pid: u64, sig: i32) fails { std.os.Errno } { if pid != 42 && pid != 43 { fail std.os.Errno { code: std.os.ESRCH } } }
+    fn ignore_sigpipe() {}
+    fn exit(code: u8) {}
+}
+
+fn ran() -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.text.join([std.sys.Fs.read_text("/ran/${e.name}")? for e in std.sys.Fs.list("/ran")?], "\n")
+}
+
+fn show(text: str) -> str {
+    try { if hound.remote.parse(text)? is .Some(p) { p.show() } else { "local" } } catch { hound.remote.BadPlace { .. } => "bad" }
+}
+
+test "places are told from paths, and nothing in them can pass for an option" {
+    for text in ["docker:api", "docker:", "ssh://dya/var/log", "ssh://root@dya:2222/var/log/my app", "ssh://dya/docker:api", "ssh://dya/docker:", "ssh://fe80::1/var/log"] { assert show(text) == text }
+    for text in ["logs", "./docker:api", "C:/logs", "dya:/var/log"] { assert show(text) == "local" }
+    for text in ["docker:-f", "docker:a b", "docker:a;b", "ssh://", "ssh://dya", "ssh://dya/", "ssh:///var/log", "ssh://-oProxyCommand=x/var", "ssh://a@-o/var", "ssh://a b/var", "ssh://a:x/var", "ssh://a:/var", "ssh://a;b/var", "ssh://dya/docker:`id`"] { assert show(text) == "bad" }
+}
+
+test "a container reads like a file, and its stack traces as one event" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/tmp")?
+        provide { Machines("unix:///var/run/docker.sock") } {
+            assert hound.run(["track", "req_8f2a", "docker:api", "--since", "1h"], NOW, "/tmp") == 0
+        }
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("12:00:00.100  docker:api:1  {\"requestId\":\"req_8f2a\",\"orderId\":\"ord_58213377\"}\n")
+        assert out.contains("docker:api:2  Error: ord_58213377 failed  (via ord_58213377)\n                  at pay.js:1\n")
+        assert !out.contains("req_77bb") && !out.contains("read as")
+        assert ran()?.contains("docker logs --timestamps --since 1798023900 api")
+        assert std.sys.Fs.list("/tmp")?.is_empty()
+    }
+}
+
+test "a trail crosses from a container to a file of another machine" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/tmp")?
+        provide { Machines("unix:///var/run/docker.sock") } {
+            // One file there was out of reach.
+            assert hound.run(["track", "req_8f2a", "ssh://dya/docker:", "ssh://dya:22/srv/it's here", "--since", "1h"], NOW, "/tmp") == 2
+        }
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("dya:docker:api:1  ") && out.contains("dya:docker:web:1  ")
+        assert out.contains("dya:app.log:1") && out.contains("ord_58213377 shipped")
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("hound: ssh://dya:22/srv/it's here: tar: ./secret: Cannot open: Permission denied\n")
+        assert !err.contains("changed") && !err.contains("hello")
+        let asked = ran()?
+        assert asked.contains(" -p 22 -- dya sh -c '") && asked.contains("-mmin -66 ")
+        assert std.sys.Fs.list("/tmp")?.is_empty()
+    }
+}
+
+test "what cannot be copied is said, and the rest is still searched" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/tmp")?
+        provide { Machines("unix:///var/run/docker.sock") } {
+            assert hound.run(["track", "req_8f2a", "docker:gone", "ssh://down/var/log", "docker:api"], NOW, "/tmp") == 2
+            assert std.sys.Stdio.Capture.stdout_text()?.contains("docker:api:1")
+            assert hound.run(["track", "req_8f2a", "docker:api", "--follow"], NOW, "/tmp") == 2
+        }
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert err.contains("hound: docker:gone: Error response from daemon: No such container: gone\n")
+        assert err.contains("hound: ssh://down/var/log: ssh: connect to host down port 22: Connection refused\n")
+        assert err.contains("--follow reads only files on this machine")
+    }
+}
+
+test "one connection serves all that is wanted of a machine, and of docker when its daemon is there" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/tmp")?
+        provide { Machines("ssh://dya") } {
+            assert hound.run(["track", "req_8f2a", "docker:api", "ssh://dya/docker:gone", "ssh://dya/srv", "docker:api"], NOW, "/tmp") == 2
+        }
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("  docker:api:1  ") && out.contains("  dya:app.log:1  ")
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("hound: ssh://dya/docker:gone: Error response from daemon: No such container: gone\n")
+        let asked = ran()?
+        // The context, one connection and the unpacking.
+        assert std.sys.Fs.list("/ran")?.len() == 3 && asked.contains("ssh -n ")
+    }
+}
+
+/// Where the reading stops must never show.
+test "a stream is cut at its marks, however it is read" (seed: u64) {
+    let random = std.tape.fresh(seed)
+    let bits = ["a", "\n", "\nhound-part", "\nmark", "\nmark-", "mark-1", "long line of text\n", "\n\n"]
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/t")?
+        let text = "ignored"
+        let want: Vec<str> = []
+        for i in 0..random.pick(5) {
+            let body = ""
+            for _ in 0..random.pick(8) { body.push(bits[random.pick(bits.len())]) }
+            text.push("\nmark-7 $i n$i\n$body")
+            want.push(body)
+        }
+        std.sys.Fs.write("/t/s", gzip(text))?
+        let parts: Vec<hound.remote.Part> = []
+        assert hound.remote.split("/t/s", "\nmark-7 ", "/t/out", mut parts, 1 + random.pick(40)).is_none()
+        assert parts.len() == want.len()
+        for i in 0..parts.len() {
+            assert parts[i].job == i && parts[i].name == "n$i"
+            let got = if std.sys.Fs.exists(parts[i].path)? { std.sys.Fs.read_text(parts[i].path)? } else { "" }
+            assert got == want[i]
+        }
+    }
+}
+
+test "only folders of runs that are over are swept" {
+    provide { std.sys.MemFs } {
+        for name in ["hound-copy-7-123", "hound-copy-43-123", "hound-copy-7", "hound-copy-7-x", "hound-copy-", "other-7-123"] { std.sys.Fs.make_dir_all("/tmp/$name/in")? }
+        provide { Machines("unix:///var/run/docker.sock") } { hound.remote.sweep("/tmp") }
+        let left = [e.name.clone() for e in std.sys.Fs.list("/tmp")?]
+        assert left.len() == 5 && !left.contains("hound-copy-7-123")
+    }
+}

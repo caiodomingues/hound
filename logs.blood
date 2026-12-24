@@ -5,10 +5,14 @@ pub struct LogFile {
     pub path: str
     /// As shown to the user, `/`-separated.
     pub name: str
+    /// What messages call it: its path, or its name if that is only of a copy.
+    pub title: str
     /// Every pass stops here, so a file growing during the run gives each pass the same bytes.
     priv len: u64
     /// When it was last written, in nanoseconds.
     priv written: i64
+    /// Holds the output of `docker logs --timestamps`.
+    pub docker: bool
     /// `.None` on file systems that number no files.
     pub id: Option<std.sys.FileId>
     /// Line breaks in its first `len` bytes. `.None` until a sweep has read it to the end.
@@ -157,8 +161,21 @@ pub fn why_failed(kind: std.sys.IoKind) -> str {
 /// Walks `paths` into a sorted, duplicate-free file list. Ignore files are not honoured, because
 /// logs are routinely git-ignored. A file last written before `window` holds nothing inside it, so it
 /// goes to `old`.
-pub fn find(paths: Vec<str>, window: hound.stamp.Window = hound.stamp.Window.all()) -> hound.logs.Logs needs { std.sys.Fs } {
+pub fn find(paths: Vec<str>, window: hound.stamp.Window = hound.stamp.Window.all(), copies: Vec<hound.remote.Copy> = []) -> hound.logs.Logs needs { std.sys.Fs } {
     let logs = Logs { files: [], faults: [], old: [] }
+    walk_into(mut logs, paths, window, "", false)
+    for c in copies { walk_into(mut logs, [c.path.clone()], window, c.label, c.docker) }
+    logs.files.sort_by { a, b => std.bytes.cmp(a.path, b.path) }
+    let files: Vec<LogFile> = []
+    for f in move logs.files {
+        if files.len() > 0 && files[files.len() - 1].path.eq(f.path) { continue }
+        files.push(f)
+    }
+    Logs { files, faults: logs.faults, old: logs.old }
+}
+
+/// `label` goes before the names of the files, or in their place for the output of `docker`.
+priv fn walk_into(mut logs: Logs, paths: Vec<str>, window: hound.stamp.Window, label: str, docker: bool) needs { std.sys.Fs } {
     let roots: Vec<str> = []
     for p in paths {
         // The walk reports a missing root as a bare message, without the reason.
@@ -175,24 +192,18 @@ pub fn find(paths: Vec<str>, window: hound.stamp.Window = hound.stamp.Window.all
     let w = walk.Walk.new(opts)
     while w.next() is .Some(e) {
         if !(e.kind is .File) { continue }
+        let name = if docker { label.clone() } else { "$label${if e.rel.is_empty() { e.name } else { e.rel }}" }
+        let title = if label.is_empty() { e.path.clone() } else { name.clone() }
         try {
             let st = std.sys.Fs.stat(e.path)?
-            let name = if e.rel.is_empty() { e.name.clone() } else { e.rel.clone() }
-            let f = LogFile { path: e.path.clone(), name, len: st.len, written: st.modified.ns, id: st.file_id(), lines: .None }
+            let f = LogFile { path: e.path.clone(), name, title, docker, len: st.len, written: st.modified.ns, id: st.file_id(), lines: .None }
             // Zero is a file system that keeps no dates.
             if f.written > 0 && f.written < window.from { logs.old.push(f) } else { logs.files.push(f) }
         } catch {
-            std.sys.IoError { kind, .. } => logs.faults.push(Fault { path: e.path.clone(), why: why_failed(kind), failed: true }),
+            std.sys.IoError { kind, .. } => logs.faults.push(Fault { path: title, why: why_failed(kind), failed: true }),
         }
     }
     for e in w.all_errors() { logs.faults.push(Fault { path: e.clone(), why: "cannot be listed", failed: true }) }
-    logs.files.sort_by { a, b => std.bytes.cmp(a.path, b.path) }
-    let files: Vec<LogFile> = []
-    for f in move logs.files {
-        if files.len() > 0 && files[files.len() - 1].path.eq(f.path) { continue }
-        files.push(f)
-    }
-    Logs { files, faults: logs.faults, old: logs.old }
 }
 
 /// Bytes of one file for one worker. `from` and `to` are only near where it starts and stops: see `cut`.
@@ -229,11 +240,13 @@ priv fn next_part(from: u64, len: u64, size: u64) -> u64 { if len - from > size 
 /// Bytes of it that this run is about.
 pub fn LogFile.size(f: hound.logs.LogFile) -> u64 { f.len }
 
+priv fn LogFile.context(f: LogFile, zone: hound.stamp.Zone) -> hound.stamp.Context { hound.stamp.Context { zone, written: f.written, docker: f.docker } }
+
 pub fn LogFile.is_in(f: hound.logs.LogFile, group: hound.logs.Group) -> bool {
     match group {
         .All => true,
-        .Plain => !f.name.ends_with(".gz"),
-        .Packed => f.name.ends_with(".gz"),
+        .Plain => !f.path.ends_with(".gz"),
+        .Packed => f.path.ends_with(".gz"),
     }
 }
 
@@ -347,7 +360,7 @@ pub fn sweep(files: [hound.logs.LogFile], wanted: [hound.logs.Wanted], zone: hou
                     match t {
                         .Read { part } => {
                             let f = files[part.file]
-                            let piece = sweep_part(f, part, size, mut hunt, mut buf, wanted, hound.stamp.Context { zone, written: f.written }, window, chunk, totals, keep, kept, noted)
+                            let piece = sweep_part(f, part, size, mut hunt, mut buf, wanted, f.context(zone), window, chunk, totals, keep, kept, noted)
                             read += piece.read
                             waited += piece.waited
                             pieces.push(piece)
@@ -355,7 +368,7 @@ pub fn sweep(files: [hound.logs.LogFile], wanted: [hound.logs.Wanted], zone: hou
                         .Search { held } => {
                             let h = shelf.texts[held]
                             let piece = Piece { at: h.at, events: [], notes: [], lines: 0, faults: [], kept: [], whole: false, ended: true, read: 0, waited: 0 }
-                            search(h.text, h.open, mut piece, mut hunt, wanted, hound.stamp.Context { zone, written: files[h.at.file].written }, window, totals, .None, 0)
+                            search(h.text, h.open, mut piece, mut hunt, wanted, files[h.at.file].context(zone), window, totals, .None, 0)
                             piece.lines = h.lines
                             pieces.push(piece)
                         },
@@ -495,9 +508,9 @@ priv fn sweep_part(f: hound.logs.LogFile, p: hound.logs.Part, size: u64, mut hun
             let before = buf.len()
             let start = std.sys.Clock.now()
             try { source.fill(fd, std.num.max(chunk, buf.len()), mut buf)? } catch {
-                hound.source.Damaged { why } => piece.faults.push(Fault { path: f.path.clone(), why, failed: true }),
+                hound.source.Damaged { why } => piece.faults.push(Fault { path: f.title.clone(), why, failed: true }),
                 std.sys.IoError { kind, .. } => {
-                    piece.faults.push(Fault { path: f.path.clone(), why: why_failed(kind), failed: true })
+                    piece.faults.push(Fault { path: f.title.clone(), why: why_failed(kind), failed: true })
                     return piece
                 },
             }
@@ -509,7 +522,7 @@ priv fn sweep_part(f: hound.logs.LogFile, p: hound.logs.Part, size: u64, mut hun
             if !sniffed && buf.len() > 0 {
                 sniffed = true
                 if is_binary(buf) {
-                    piece.faults.push(Fault { path: f.path.clone(), why: "skipped: not a text file", failed: false })
+                    piece.faults.push(Fault { path: f.title.clone(), why: "skipped: not a text file", failed: false })
                     piece.whole = keeping
                     return piece
                 }
@@ -548,7 +561,7 @@ priv fn sweep_part(f: hound.logs.LogFile, p: hound.logs.Part, size: u64, mut hun
         piece.ended = source.is_done()
         piece.whole = keeping && piece.ended
     } catch {
-        std.sys.IoError { kind, .. } => piece.faults.push(Fault { path: f.path.clone(), why: why_failed(kind), failed: true }),
+        std.sys.IoError { kind, .. } => piece.faults.push(Fault { path: f.title.clone(), why: why_failed(kind), failed: true }),
     }
     piece
 }

@@ -14,6 +14,7 @@ identifiers to follow, and showing the user what was not followed.
 | `skip` | search for many long needles at once |
 | `stamp` | timestamp formats and zones |
 | `source` | how a file is stored: plain, gzip or UTF-16 |
+| `remote` | logs of containers and other machines, copied to be read as files |
 | `logs` | files, chunks, line numbers, and which lines form one event |
 | `trail` | hops and the hub rule |
 | `recall` | the text of events that were only noted, read again for printing |
@@ -111,6 +112,18 @@ recent text, because a pass over the whole logs for each new id would never catc
 
 It was checked by feeding logs in random pieces to a followed directory and comparing with a plain run on the
 result.
+
+**Remote logs are copied, then searched.** A trail takes several passes, and the hub rule needs counts over all
+files, so searching on the other side would mean installing hound there or several rounds of `grep` that decide
+boundaries differently. Copying needs `sh`, `find`, `tar` and `gzip`. `gzip -1` there took half the time of `ssh -C`.
+
+**One connection per machine.** `ufw limit` blocks the sixth connection in 30 seconds, and four containers copied one
+by one ran into it. So one script writes all parts into one stream, each after a line with a mark made up for the
+run, which no log can hold. The same mark on standard error tells whose complaints follow. `docker` over an SSH
+context opens a connection per command, so such a context is asked over hound's own.
+
+**`docker logs --timestamps` is a format of its own.** Its lines look like any log with an ISO time, but Docker stamps
+each line of a stack trace. Only the source tells the two apart, so the file carries the fact and nothing is guessed.
 
 ## Synthesis decision
 

@@ -263,6 +263,6 @@ test "what a turn brought, in both formats" {
         let json = hound.report.Writer.new(z, .JsonLines)
         assert json.write_batch(l.files, l.state.steps, b)?
         assert std.sys.Stdio.Capture.stdout_text()?.starts_with("{\"type\":\"pivot\",\"pivot\":\"job=991\",\"from\":\"req_8f2a\",\"fate\":\"followed\",\"lines\":2}\n{\"type\":\"ignored\",\"key\":\"took\"}\n{\"type\":\"event\"")
-        assert hound.run(["track", "req_8f2a", "/logs", "--follow", "--until", "1h"], NOW) == 2
+        assert provide { std.sys.Process.Test } { hound.run(["track", "req_8f2a", "/logs", "--follow", "--until", "1h"], NOW, "/tmp") } == 2
     }
 }
