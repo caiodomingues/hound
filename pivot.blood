@@ -59,6 +59,9 @@ priv const CLOCK_KEYS: [str; 6] = ["time", "ts", "timestamp", "@timestamp", "dat
 /// Longer runs are payloads (base64, JWT), not identifiers.
 priv const MAX_VALUE: u64 = 128
 
+/// Alphanumeric runs this long do not repeat by chance, whatever they are glued to.
+priv const UNIQUE: u64 = 16
+
 priv const WORD: u8 = 1
 /// Holds two word characters together, but is not part of a value at its ends.
 priv const JOINT: u8 = 2
@@ -94,6 +97,7 @@ priv fn is_attribute(key: str) -> bool {
 priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
 priv fn is_upper(c: u8) -> bool { c >= 'A' && c <= 'Z' }
 priv fn is_alpha(c: u8) -> bool { is_upper(c) || (c >= 'a' && c <= 'z') }
+priv fn is_alnum(c: u8) -> bool { is_digit(c) || is_alpha(c) }
 priv fn is_hex(c: u8) -> bool { is_digit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') }
 priv fn is_word(c: u8) -> bool { CLASS[c.to_u64()] & WORD != 0 }
 priv fn is_joint(c: u8) -> bool { CLASS[c.to_u64()] & JOINT != 0 }
@@ -104,7 +108,11 @@ priv fn text_of(d: [u8]) -> str { std.text.from_utf8_lossy(d) }
 
 /// `[lo, hi)` is a whole identifier: `991` is not one inside `1991`, `991.5` or `991-b`, but is
 /// in `991.` and `(991)`. An edge that is not a word character asks for nothing.
-priv fn is_whole(d: [u8], lo: u64, hi: u64) -> bool {
+///
+/// A `lone` one is also whole in `chat_<uuid>_4` or `<uuid>.jpg`: only a letter or a digit makes it part of
+/// another.
+priv fn is_whole(d: [u8], lo: u64, hi: u64, lone: bool) -> bool {
+    if lone { return (lo == 0 || !is_alnum(d[lo - 1])) && (hi == d.len() || !is_alnum(d[hi])) }
     if is_word(d[lo]) && lo > 0 {
         let c = d[lo - 1]
         if is_word(c) || (is_joint(c) && lo > 1 && is_word(d[lo - 2])) { return false }
@@ -151,8 +159,9 @@ priv fn key_start(d: [u8], end: u64) -> u64 {
 }
 
 /// What names the value starting at `lo`, read leftwards on the same line. Strong: `k=v`, `k:v`,
-/// `"k": v`. Weak: `k v`, `k #v`, `k: v`.
+/// `"k": v`, and the `sshd[812]:` of syslog. Weak: `k v`, `k #v`, `k: v`.
 priv fn naming(d: [u8], lo: u64) -> Option<Naming> {
+    if lo > 0 && d[lo - 1] == '[' { return program(d, lo) }
     let q = skip_back(d, lo, true)
     let b = skip_back(d, q, false)
     if b == 0 { return .None }
@@ -178,6 +187,17 @@ priv fn naming(d: [u8], lo: u64) -> Option<Naming> {
     .Some(Naming { key, strong })
 }
 
+/// Syslog's `sshd[812]:`, where the number is one run of a program. Short numbers are more often a position
+/// in a list, or a service that never ends, such as `systemd[1]`.
+priv fn program(d: [u8], lo: u64) -> Option<Naming> {
+    let hi = lo
+    while hi < d.len() && is_digit(d[hi]) { hi += 1 }
+    if hi - lo < 3 || hi + 1 >= d.len() || d[hi] != ']' || d[hi + 1] != ':' { return .None }
+    let start = key_start(d, lo - 1)
+    if start == lo - 1 || !is_alpha(d[start]) || (start > 0 && !is_blank(d[start - 1]) && d[start - 1] != '/') { return .None }
+    .Some(Naming { key: stem(d[start..lo - 1]), strong: true })
+}
+
 /// `"job":{"id":991}`: the object's own key names a bare `id` that opens it.
 priv fn owner(d: [u8], key_at: u64) -> Option<str> {
     let i = skip_back(d, skip_back(d, key_at, true), false)
@@ -198,6 +218,61 @@ priv fn is_uuid(v: [u8]) -> bool {
     }
     true
 }
+
+/// Unique enough to be recognised inside a longer token.
+priv fn is_lone(v: [u8]) -> bool {
+    if is_uuid(v) { return true }
+    let digit = false
+    for c in v {
+        if !is_alnum(c) { return false }
+        if is_digit(c) { digit = true }
+    }
+    digit && v.len() >= UNIQUE
+}
+
+@derive(Copy)
+priv struct Part { lo: u64, hi: u64 }
+
+/// The UUIDs and long hex glued into the token `[lo, hi)`, as in `chat_<uuid>_4` or a `traceparent`. Empty when
+/// the token is better taken whole: a bare one, or one behind a plain prefix (`req_<hex>`).
+///
+/// One that touches a dot is left out. It is mostly the hash in the name of a file that many requests load.
+priv fn parts(d: [u8], lo: u64, hi: u64) -> Vec<Part> {
+    let out: Vec<Part> = []
+    if hi - lo <= UNIQUE || is_uuid(d[lo..hi]) { return out }
+    let i = lo
+    let digit_before = false
+    let prefixed = false
+    while i < hi {
+        if !is_alnum(d[i]) {
+            i += 1
+            continue
+        }
+        let end = i
+        let digits: u64 = 0
+        let hex = true
+        while end < hi && is_alnum(d[end]) {
+            if is_digit(d[end]) { digits += 1 }
+            if !is_hex(d[end]) { hex = false }
+            end += 1
+        }
+        let found = hex && digits > 0 && digits < end - i && end - i >= UNIQUE
+        if hex && end - i == 8 && i + 36 <= hi && (i + 36 == hi || !is_alnum(d[i + 36])) && is_uuid(d[i..i + 36]) {
+            end = i + 36
+            found = true
+        }
+        if found {
+            if end == hi && !digit_before { prefixed = true }
+            if (i == lo || is_glue(d[i - 1])) && (end == hi || is_glue(d[end])) { out.push(Part { lo: i, hi: end }) }
+        }
+        if digits > 0 || found { digit_before = true }
+        i = end
+    }
+    if prefixed { return [] }
+    out
+}
+
+priv fn is_glue(c: u8) -> bool { c == '_' || c == '-' }
 
 priv fn is_ipv4(v: [u8]) -> bool {
     let dots: u64 = 0
@@ -302,8 +377,10 @@ pub fn tokens(line: [u8]) -> Vec<hound.pivot.Token> {
         if seen & TELLING == 0 && !is_assigned(line, lo) { continue }
         let hi = i
         while is_joint(line[hi - 1]) { hi -= 1 }
-        if hi - lo > MAX_VALUE || !is_whole(line, lo, hi) { continue }
-        if token(line, lo, hi) is .Some(t) { out.push(t) }
+        if hi - lo > MAX_VALUE || !is_whole(line, lo, hi, false) { continue }
+        let glued = parts(line, lo, hi)
+        for p in glued { if token(line, p.lo, p.hi, lo) is .Some(t) { out.push(t) } }
+        if glued.is_empty() { if token(line, lo, hi, lo) is .Some(t) { out.push(t) } }
     }
     out
 }
@@ -315,10 +392,11 @@ priv fn is_assigned(d: [u8], lo: u64) -> bool {
     i > 0 && (d[i - 1] == '=' || d[i - 1] == ':' || d[i - 1] == '#')
 }
 
-priv fn token(line: [u8], lo: u64, hi: u64) -> Option<Token> {
+/// `named` is where the value that a key names starts: `lo`, or earlier for a part of a value.
+priv fn token(line: [u8], lo: u64, hi: u64, named: u64) -> Option<Token> {
     let v = line[lo..hi]
     let family = self_family(v)
-    let name = naming(line, lo)
+    let name = naming(line, named)
     let key = ""
     let strong = false
     if name is .Some(n) {
@@ -331,8 +409,8 @@ priv fn token(line: [u8], lo: u64, hi: u64) -> Option<Token> {
         // `id=<uuid>` names nothing, yet the value stands on its own.
         // An address is a place: every request of one client or proxy shares it.
         let weak: Option<Why> = if (attribute && !key.eq("id")) || f.eq("ip") { .Some(.Attribute) } else { .None }
-        let named = if strong { key.clone() } else if f.eq("ip") { "ip" } else { "" }
-        return .Some(Token { pivot: .Value { text: text_of(v) }, key: named.clone(), family: if f.is_empty() { named } else { f.clone() }, weak })
+        let label = if strong { key.clone() } else if f.eq("ip") { "ip" } else { "" }
+        return .Some(Token { pivot: .Value { text: text_of(v) }, key: label.clone(), family: if f.is_empty() { label } else { f.clone() }, weak })
     }
     if key.is_empty() { return .None }
     let next: u8 = if hi < line.len() { line[hi] } else { 0 }
@@ -367,6 +445,8 @@ pub struct Hunt {
     priv ids: Vec<u64>
     /// Parallel to `pivots`.
     priv needles: Vec<str>
+    /// Parallel to `pivots`: whether it is recognised glued to others.
+    priv lone: Vec<bool>
     priv engine: hound.pivot.Engine
     /// For the needles that are not in `engine`; they would slow it down.
     priv other: Option<hound.pivot.Engine>
@@ -429,14 +509,15 @@ priv fn build(move pivots: Vec<hound.pivot.Pivot>, move ids: Vec<u64>) -> hound.
         if !distinct.contains(n) { distinct.push(n.clone()) }
         needles.push(n)
     }
+    let lone = [is_lone(n) for n in needles]
     let longest: u64 = 0
     for n in distinct { longest = std.num.max(longest, n.len()) }
     let long = [n.clone() for n in distinct if n.len() >= LONG]
     if long.len() >= CROWD { if hound.skip.Skip.new(long) is .Some(skip) {
         let rest = [n.clone() for n in distinct if n.len() < LONG]
-        return Hunt { pivots, ids, needles, engine: .Many { skip }, other: if rest.is_empty() { .None } else { .Some(choose(rest)) }, longest }
+        return Hunt { pivots, ids, needles, lone, engine: .Many { skip }, other: if rest.is_empty() { .None } else { .Some(choose(rest)) }, longest }
     } }
-    Hunt { pivots, ids, needles, engine: choose(distinct), other: .None, longest }
+    Hunt { pivots, ids, needles, lone, engine: choose(distinct), other: .None, longest }
 }
 
 priv fn choose(needles: Vec<str>) -> Engine {
@@ -491,7 +572,7 @@ pub fn Hunt.next(h: hound.pivot.Hunt, data: [u8], mut at: u64) -> Option<hound.p
         for i in 0..h.needles.len() {
             if h.needles[i].byte(0) != data[lo] { continue }
             let hi = lo + h.needles[i].len()
-            if hi <= n && data[lo..hi].eq(h.needles[i]) && is_whole(data, lo, hi) && named_right(h.pivots[i], data, lo) { found.push(h.ids[i]) }
+            if hi <= n && data[lo..hi].eq(h.needles[i]) && is_whole(data, lo, hi, h.lone[i]) && named_right(h.pivots[i], data, lo) { found.push(h.ids[i]) }
         }
         if !found.is_empty() { return .Some(Hit { at: lo, pivots: found }) }
     }

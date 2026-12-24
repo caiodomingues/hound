@@ -54,7 +54,9 @@ Exit status: 0 found, 1 nothing found, 2 an input could not be read or an argume
 ## What it follows
 
 - **Followed:** UUIDs, long hex, prefixed ids (`req_8f2a`), e-mails, and `key=value` pairs whose value
-  has a digit.
+  has a digit. In syslog, `sshd[2763526]:` counts as `sshd=2763526`.
+- **Glued ids:** a UUID, or 16 or more letters and digits, is also found inside `chat_<uuid>_4`, `<uuid>.jpg` or a
+  `traceparent`. A shorter id is not: `req_8f2a_3` is not `req_8f2a`.
 - **Not followed, listed as `ignored keys`:** words, durations, and keys that name a place or a
   quantity (`host`, `client_ip`, `status_code`, `duration_ms`).
 - **Not followed, listed as `mentioned`:** ids written as prose, such as `job 991`.
@@ -160,6 +162,8 @@ stops at the job and names what is `past --hops`. Add `--hops 7` to follow the p
   (385 MiB) took 1.4 GB and 7 s.
 - An event shows at most 16 KiB of text.
 - `req=17` and `request_id=17` are different keys.
+- Process ids are only unique on one machine, and get used again: `sshd=812` joins two machines' logs if both are
+  given.
 
 ## Build
 

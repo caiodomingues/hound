@@ -59,6 +59,34 @@ test "a hunt respects boundaries and keys" {
     assert hits("connection reset", "connection reset by peer; connection resets") == 1
 }
 
+const A: str = "550e8400-e29b-41d4-a716-446655440000"
+const B: str = "3A7711CC7F9786728DA1"
+const C: str = "4bf92f3577b34da6a3ce929d0e0e4736"
+
+test "a unique id is found glued to others, a short one is not" {
+    for line in ["key: '${A}_${B}_4'", "chat-$B", "/media/$B.jpg", "$B@g.us"] { assert hits(B, line) == 1 }
+    assert hits(A, "${A}_${B}_4 /media/$A.jpg conn-$A") == 3
+    assert hits(C, "00-$C-00f067aa0ba902b7-01") == 1
+    assert hits(B, "x$B ${B}0 0_x$B") == 0
+    assert hits("req_8f2a", "req_8f2a_3 req_8f2a.jpg") == 0
+    assert hits("446655440000", A) == 0
+}
+
+test "glued ids are followed each on its own" {
+    assert shown("updateKey: '${A}_${B}_4'") == "$A $B"
+    assert shown("traceparent=00-$C-00f067aa0ba902b7-01") == "$C 00f067aa0ba902b7"
+    assert shown("container=${A}_4") == "$A~attribute"
+    assert shown("req_$C $A conn-$A $B") == "req_$C $A conn-$A $B"
+    assert shown("GET /page-00f067aa0ba902b7.js") == ""
+}
+
+test "the process id of syslog belongs to its program" {
+    assert shown("Dec 23 12:04:01 web1 sshd[2763526]: Invalid user bob") == "sshd=2763526"
+    assert shown("web1 postfix/smtpd[812]: connect") == "smtpd=812"
+    assert shown("web1 systemd[1]: x items[812] = 3, \"rows[812]: x") == ""
+    assert hits("sshd=812", "sshd[812]: a sshd[8120]: b cron[812]: c") == 1
+}
+
 test "a hunt over many pivots reports each of them" {
     let h = hound.pivot.Hunt.new([.Keyed { key: "job", value: "991" }, .Keyed { key: "order", value: "991" }, .Value { text: "req_8f2a" }])
     let at: u64 = 0
@@ -76,7 +104,7 @@ test "scents parse as pivots" {
 }
 
 test "every token found is found again by a hunt" (seed: u64, mut random: std.Tape) {
-    let parts = ["job", "_id", "Id", "991", "req_8f2a", "=", ":", "\"", " ", "{", "}", ",", "-", ".", "@", "a", "7", "#", "\\", "\n", "id"]
+    let parts = ["job", "_id", "Id", "991", "req_8f2a", "=", ":", "\"", " ", "{", "}", ",", "-", ".", "@", "a", "7", "#", "\\", "\n", "id", "[", "]", "_", A, B, C]
     let line = ""
     for _ in 0..random.pick(24) { line.push(parts[random.pick(parts.len())]) }
     for t in hound.pivot.tokens(line) {

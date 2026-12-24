@@ -30,6 +30,12 @@ by the previous hop. H hops cost at most H+1 passes. Memory follows the trail, n
 reduced to a stem. Search engines only propose offsets; `Hunt.next` decides boundaries and keys with the
 same code that extracts tokens. A property test holds the two together.
 
+**Long ids stand alone.** `_`, `-` and `.` hold a token together, since `req_8f2a_3` is not `req_8f2a`. But
+programs also glue whole ids into one key, `<instance>_<message>_4`. An id too long to repeat by chance (a UUID, or
+16 letters and digits) is therefore whole unless a letter or digit touches it, and such a token gives the ids in
+it instead of itself. Those touching a dot are found but not hopped to: they are mostly hashes in asset names. On
+real logs this found 1,147 lines of 34 message and instance ids that were missed before.
+
 **A wide trail skips.** A hop may search for 256 pivots. SIMD takes 64, and Aho-Corasick beyond that reads
 byte by byte. Ids are long, so `skip` looks at the end of a window as long as the shortest needle and mostly
 moves on by that length: 200 UUIDs in 668 MB took 0.8 s of processor time instead of 7.8. One short needle
