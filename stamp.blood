@@ -45,6 +45,8 @@ pub fn Zone.parse(text: str) -> hound.stamp.Zone fails { hound.stamp.BadZone } {
     fail hound.stamp.BadZone { text: text.clone() }
 }
 
+pub fn Zone.utc() -> hound.stamp.Zone { Zone { east_s: 0 } }
+
 pub fn Zone.show(z: hound.stamp.Zone) -> str {
     let s = if z.east_s < 0 { 0 - z.east_s } else { z.east_s }
     let sign = if z.east_s < 0 { "-" } else { "+" }
@@ -203,6 +205,9 @@ priv fn continues(message: [u8]) -> bool {
     let c = message[0]
     c == ' ' || c == '}' || c == ']' || c == ')' || std.bytes.starts_with(message, "\\t") || std.bytes.starts_with(message, "\\n") || std.bytes.starts_with(message, "Caused by: ")
 }
+
+/// The time that `docker logs --timestamps` puts before a line, whatever the line is.
+pub fn docker_stamp(line: [u8]) -> Option<hound.stamp.Stamp> { iso_at(line, 0, Context { zone: Zone.utc(), written: 0 }) }
 
 /// What follows the time that `docker logs --timestamps` puts before each line. All of a line without one.
 pub fn message(line: [u8]) -> [u8] {

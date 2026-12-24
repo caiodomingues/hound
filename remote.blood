@@ -108,7 +108,7 @@ pub fn Place.show(p: hound.remote.Place) -> str {
     "ssh://$host$port${if p.what is .Path { .. } { "" } else { "/" }}$what"
 }
 
-/// `api` of a container, or `dya:` before the names of files.
+/// `api` of a container, or `web1:` before the names of files.
 priv fn Place.label(p: Place) -> str {
     let host = if p.host is .Some(h) { "$h:" } else { "" }
     match p.what { .Container { name } => "${host}docker:$name", _ => host }
@@ -192,9 +192,7 @@ priv fn grouped(places: [hound.remote.Place], mut faults: Vec<hound.logs.Fault>)
     let jobs: Vec<Job> = []
     let known: Vec<hound.remote.Place> = []
     for p in places {
-        // All of them include the one.
-        let all = Place { host: p.host.clone(), port: p.port.clone(), what: .Containers }
-        if has(known, p) || (p.what is .Container { .. } && has(places, all)) { continue }
+        if has(known, p) { continue }
         known.push(p.clone())
         if p.host is .Some(h) {
             jobs.push(Job { place: p.clone(), host: .Some(h.clone()), port: p.port.clone() })
@@ -202,7 +200,12 @@ priv fn grouped(places: [hound.remote.Place], mut faults: Vec<hound.logs.Fault>)
             jobs.push(Job { place: p.clone(), host: e.host.clone(), port: e.port.clone() })
         } else if p.what is .Containers {
             let found = names(p, mut faults)
-            for name in move found { jobs.push(Job { place: Place { host: .None, port: "", what: .Container { name } }, host: .None, port: "" }) }
+            for name in move found {
+                let one = Place { host: .None, port: "", what: .Container { name } }
+                if has(known, one) { continue }
+                known.push(one.clone())
+                jobs.push(Job { place: one, host: .None, port: "" })
+            }
         } else {
             jobs.push(Job { place: p.clone(), host: .None, port: "" })
         }
@@ -246,13 +249,43 @@ priv fn from_here(p: Place, at: str, window: hound.stamp.Window) -> Copies needs
     let c = Copies { made: [], faults: [] }
     let .Container { name } = p.what else { return c }
     // Asked first, because afterwards its complaints would be among the lines of the log.
-    if run([p.clone()], command("docker", ["logs", "--tail", "0", name.clone()], "", .Null), "", mut c.faults).is_none() { return c }
+    let .Some(o) = run([p.clone()], command("docker", ["logs", "--timestamps", "--tail", "1", name.clone()], "", .Capture), "", mut c.faults) else { return c }
     let args: Vec<str> = ["logs", "--timestamps"]
     for r in docker_range(window) { args.push(r.clone()) }
     args.push(name.clone())
     let _ = run([p.clone()], std.sys.Command { stderr: .MergeStdout, ..command("docker", args, "", .File { path: at.clone() }) }, "", mut c.faults)
+    if c.faults.is_empty() && missing(at, if o.stdout.is_empty() { o.stderr } else { o.stdout }, window) is .Some(why) { c.faults.push(fault(p, why)) }
     if size(at) > 0 { c.made.push(Copy { path: at.clone(), label: p.label(), docker: true }) }
     c
+}
+
+/// How much of the end of a log to look at for its last line.
+priv const LAST: u64 = 65_536
+
+/// Docker reads its files up to the first damaged record, such as a crash leaves behind, and ends as if that
+/// was all. `newest` is the last line, which it finds from the end of the file. Says so if `path` lacks it.
+priv fn missing(path: str, newest: str, window: hound.stamp.Window) -> Option<str> needs { std.sys.Fs } {
+    let .Some(wrote) = hound.stamp.docker_stamp(newest) else { return .None }
+    if wrote.ns < window.from || wrote.ns > window.to { return .None }
+    let len = size(path)
+    let end = std.bytes.Bytes.new()
+    if len > 0 {
+        try {
+            let fd = std.sys.Fs.open(path, .Read)?
+            defer std.sys.Fs.close_quiet(move fd)
+            let _ = std.sys.Fs.read_at(fd, len - std.num.min(len, LAST), LAST, mut end)?
+        } catch { std.sys.IoError { kind, .. } => { return .Some(hound.logs.why_failed(kind)) } }
+    }
+    let d: [u8] = end
+    let from = d.len() - std.num.min(d.len(), 1)
+    while from > 0 && d[from - 1] != '\n' { from -= 1 }
+    let got = hound.stamp.docker_stamp(d[from..d.len()])
+    // The line began before what was read.
+    if len > 0 && got.is_none() { return .None }
+    if got is .Some(g) { if g.ns >= wrote.ns { return .None } }
+    let utc = hound.stamp.Zone.utc()
+    let until = if got is .Some(g) { "stops on ${hound.stamp.day(g, utc)}" } else { "is empty" }
+    .Some("incomplete: what Docker gives $until, but the container wrote until ${hound.stamp.day(wrote, utc)}. Docker stops at a damaged record; hound can read the file itself, which `docker inspect -f '{{.LogPath}}'` names")
 }
 
 /// All that is wanted of one machine, over one connection. What it makes has names that start with `at`.
@@ -267,13 +300,20 @@ priv fn from_afar(jobs: [Job], at: str, window: hound.stamp.Window, now: i64) ->
     let broken = split(stream, "\n$mark ", at, mut parts)
     if broken is .Some(why) && whole { c.faults.push(fault(places[0], why)) }
     drop(stream)
+    let named: Vec<hound.remote.Place> = []
     for p in parts {
-        if p.job >= places.len() || size(p.path) == 0 { continue }
+        if p.job >= places.len() { continue }
         let place = places[p.job]
         if !(place.what is .Path { .. }) {
-            if is_name(p.name) { c.made.push(Copy { path: p.path.clone(), label: Place { host: place.host.clone(), port: "", what: .Container { name: p.name.clone() } }.label(), docker: true }) }
+            let one = Place { host: place.host.clone(), port: place.port.clone(), what: .Container { name: p.name.clone() } }
+            // Asked for by name, and then met again among all.
+            if !is_name(p.name) || has(named, one) { continue }
+            named.push(one.clone())
+            if whole && broken.is_none() { if missing(p.path, p.last, window) is .Some(why) { c.faults.push(fault(one, why)) } }
+            if size(p.path) > 0 { c.made.push(Copy { path: p.path.clone(), label: one.label(), docker: true }) }
             continue
         }
+        if size(p.path) == 0 { continue }
         let dir = "${p.path}.d"
         try { std.sys.Fs.create_dir_mode(dir, 0o700)? } catch {
             std.sys.IoError { kind, .. } => {
@@ -304,10 +344,10 @@ priv fn leaf(path: str) -> str {
     path[from..path.len()].clone()
 }
 
-/// What came of `job`, for the container `name` if it is about containers.
-pub struct Part { pub job: u64, pub name: str, pub path: str }
+/// What came of `job`, for the container `name` if it is about containers. `last` is when that last wrote.
+pub struct Part { pub job: u64, pub name: str, pub last: str, pub path: str }
 
-/// Unpacks `stream` into a file per part. Each part follows a line `<mark><job> <name>`, whose `mark` starts with
+/// Unpacks `stream` into a file per part. Each part follows a line `<mark><job> <name> <last>`, whose `mark` starts with
 /// a line break of its own. Says what broke it off, if something did.
 pub fn split(stream: str, mark: str, at: str, mut parts: Vec<hound.remote.Part>, step: u64 = STEP) -> Option<str> needs { std.sys.Fs } {
     try {
@@ -339,9 +379,9 @@ pub fn split(stream: str, mark: str, at: str, mut parts: Vec<hound.remote.Part>,
                     break
                 }
                 let head = std.text.from_utf8_lossy(d[found + mark.len()..end])
-                let space = std.bytes.find_byte(head, 0, head.len(), ' ')
-                let job = if is_number(head[0..space]) && space < 6 { number(head[0..space]) } else { std.u64.MAX }
-                parts.push(Part { job, name: if space < head.len() { head[space + 1..head.len()].clone() } else { "" }, path: "$at-${parts.len()}" })
+                let words: Vec<str> = [w.clone() for w in head.split(" ")]
+                let job = if is_number(words[0]) && words[0].len() < 6 { number(words[0]) } else { std.u64.MAX }
+                parts.push(Part { job, name: if words.len() > 1 { words[1].clone() } else { "" }, last: if words.len() > 2 { words[2].clone() } else { "" }, path: "$at-${parts.len()}" })
                 buf.consume(end + 1)
             }
         }
@@ -386,7 +426,7 @@ priv fn script(places: [hound.remote.Place], mark: str, window: hound.stamp.Wind
         }
         jobs.push("echo '$mark $i' >&2; $work; ")
     }
-    "export LC_ALL=C; part() { printf '\\n%s %s\\n' '$mark' \"$$1\"; }; logs() { docker logs --tail 0 \"$$2\" >/dev/null && { part \"$$1 $$2\"; docker logs --timestamps $range \"$$2\" 2>&1 || echo \"hound: the log of $$2 broke off\" >&2; }; }; { $jobs} | gzip -1"
+    "export LC_ALL=C; part() { printf '\\n%s %s\\n' '$mark' \"$$1\"; }; logs() { if last=$$(docker logs --timestamps --tail 1 \"$$2\" 2>&1); then part \"$$1 $$2 $${last%% *}\"; docker logs --timestamps $range \"$$2\" 2>&1 || echo \"hound: the log of $$2 broke off\" >&2; else echo \"$$last\" >&2; fi; }; { $jobs} | gzip -1"
 }
 
 /// Journals and login records are binary, and may be large. `-exec` and not a pipe, because the `tar` of

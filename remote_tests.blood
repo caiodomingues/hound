@@ -15,10 +15,11 @@ fn gzip(text: [u8]) -> Vec<u8> {
 
 /// What the other machine does with one job of a script: standard output, then standard error.
 fn answer(i: u64, job: str) -> (str, str) {
-    if job.contains("docker ps") { return ("\n$MARK $i web\n${API}\n$MARK $i api\n${API}", "") }
+    if job.contains("docker ps") { return ("\n$MARK $i web 2026-12-23T12:00:02Z\n${API}\n$MARK $i api 2026-12-23T12:00:02Z\n${API}", "") }
     if job.contains("find -H") { return ("\n$MARK $i\nan archive", "tar: ./app.log: file changed as we read it\ntar: ./secret: Cannot open: Permission denied\n") }
     if job.contains("gone") { return ("", "Error response from daemon: No such container: gone\n") }
-    ("\n$MARK $i api\n${API}", "")
+    if job.contains("damaged") { return ("\n$MARK $i damaged 2026-12-24T00:00:00Z\n${API}\n$MARK $i empty 2026-12-22T00:00:00Z\n", "") }
+    ("\n$MARK $i api 2026-12-23T12:00:02Z\n${API}", "")
 }
 
 /// Stands for `docker`, `ssh` and `tar`. Writes down what it was asked to run. `docker` talks to `engine`.
@@ -55,6 +56,8 @@ layer Machines(engine: str): std.sys.Process needs { std.sys.Fs } {
         } else if line.contains("gone") {
             err = "Error response from daemon: No such container: gone\n"
             code = 1
+        } else if line.contains("--tail 1") {
+            out.push_bytes(if line.contains("damaged") { "2026-12-24T00:00:00Z later\n" } else { "2026-12-23T12:00:02Z req_77bb\n" })
         } else if line.contains("--timestamps") {
             out.push_bytes(API)
         }
@@ -80,9 +83,9 @@ fn show(text: str) -> str {
 }
 
 test "places are told from paths, and nothing in them can pass for an option" {
-    for text in ["docker:api", "docker:", "ssh://dya/var/log", "ssh://root@dya:2222/var/log/my app", "ssh://dya/docker:api", "ssh://dya/docker:", "ssh://fe80::1/var/log"] { assert show(text) == text }
-    for text in ["logs", "./docker:api", "C:/logs", "dya:/var/log"] { assert show(text) == "local" }
-    for text in ["docker:-f", "docker:a b", "docker:a;b", "ssh://", "ssh://dya", "ssh://dya/", "ssh:///var/log", "ssh://-oProxyCommand=x/var", "ssh://a@-o/var", "ssh://a b/var", "ssh://a:x/var", "ssh://a:/var", "ssh://a;b/var", "ssh://dya/docker:`id`"] { assert show(text) == "bad" }
+    for text in ["docker:api", "docker:", "ssh://web1/var/log", "ssh://root@web1:2222/var/log/my app", "ssh://web1/docker:api", "ssh://web1/docker:", "ssh://fe80::1/var/log"] { assert show(text) == text }
+    for text in ["logs", "./docker:api", "C:/logs", "web1:/var/log"] { assert show(text) == "local" }
+    for text in ["docker:-f", "docker:a b", "docker:a;b", "ssh://", "ssh://web1", "ssh://web1/", "ssh:///var/log", "ssh://-oProxyCommand=x/var", "ssh://a@-o/var", "ssh://a b/var", "ssh://a:x/var", "ssh://a:/var", "ssh://a;b/var", "ssh://web1/docker:`id`"] { assert show(text) == "bad" }
 }
 
 test "a container reads like a file, and its stack traces as one event" {
@@ -105,16 +108,16 @@ test "a trail crosses from a container to a file of another machine" {
         std.sys.Fs.make_dir_all("/tmp")?
         provide { Machines("unix:///var/run/docker.sock") } {
             // One file there was out of reach.
-            assert hound.run(["track", "req_8f2a", "ssh://dya/docker:", "ssh://dya:22/srv/it's here", "--since", "1h"], NOW, "/tmp") == 2
+            assert hound.run(["track", "req_8f2a", "ssh://web1/docker:", "ssh://web1:22/srv/it's here", "--since", "1h"], NOW, "/tmp") == 2
         }
         let out = std.sys.Stdio.Capture.stdout_text()?
-        assert out.contains("dya:docker:api:1  ") && out.contains("dya:docker:web:1  ")
-        assert out.contains("dya:app.log:1") && out.contains("ord_58213377 shipped")
+        assert out.contains("web1:docker:api:1  ") && out.contains("web1:docker:web:1  ")
+        assert out.contains("web1:app.log:1") && out.contains("ord_58213377 shipped")
         let err = std.sys.Stdio.Capture.stderr_text()?
-        assert err.contains("hound: ssh://dya:22/srv/it's here: tar: ./secret: Cannot open: Permission denied\n")
+        assert err.contains("hound: ssh://web1:22/srv/it's here: tar: ./secret: Cannot open: Permission denied\n")
         assert !err.contains("changed") && !err.contains("hello")
         let asked = ran()?
-        assert asked.contains(" -p 22 -- dya sh -c '") && asked.contains("-mmin -66 ")
+        assert asked.contains(" -p 22 -- web1 sh -c '") && asked.contains("-mmin -66 ")
         assert std.sys.Fs.list("/tmp")?.is_empty()
     }
 }
@@ -137,12 +140,12 @@ test "what cannot be copied is said, and the rest is still searched" {
 test "one connection serves all that is wanted of a machine, and of docker when its daemon is there" {
     provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Stdio.Capture } {
         std.sys.Fs.make_dir_all("/tmp")?
-        provide { Machines("ssh://dya") } {
-            assert hound.run(["track", "req_8f2a", "docker:api", "ssh://dya/docker:gone", "ssh://dya/srv", "docker:api"], NOW, "/tmp") == 2
+        provide { Machines("ssh://web1") } {
+            assert hound.run(["track", "req_8f2a", "docker:api", "ssh://web1/docker:gone", "ssh://web1/srv", "docker:api"], NOW, "/tmp") == 2
         }
         let out = std.sys.Stdio.Capture.stdout_text()?
-        assert out.contains("  docker:api:1  ") && out.contains("  dya:app.log:1  ")
-        assert std.sys.Stdio.Capture.stderr_text()?.contains("hound: ssh://dya/docker:gone: Error response from daemon: No such container: gone\n")
+        assert out.contains("  docker:api:1  ") && out.contains("  web1:app.log:1  ")
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("hound: ssh://web1/docker:gone: Error response from daemon: No such container: gone\n")
         let asked = ran()?
         // The context, one connection and the unpacking.
         assert std.sys.Fs.list("/ran")?.len() == 3 && asked.contains("ssh -n ")
@@ -171,6 +174,35 @@ test "a stream is cut at its marks, however it is read" (seed: u64) {
             assert parts[i].job == i && parts[i].name == "n$i"
             let got = if std.sys.Fs.exists(parts[i].path)? { std.sys.Fs.read_text(parts[i].path)? } else { "" }
             assert got == want[i]
+        }
+    }
+}
+
+test "a log that Docker does not give whole is told" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/tmp")?
+        provide { Machines("unix:///var/run/docker.sock") } {
+            assert hound.run(["track", "req_8f2a", "docker:api", "ssh://web1/docker:api"], NOW, "/tmp") == 0
+            assert std.sys.Stdio.Capture.stderr_text()? == "hound: copying docker:api, ssh://web1/docker:api\n"
+            assert hound.run(["track", "req_8f2a", "docker:damaged", "ssh://web1/docker:damaged"], NOW, "/tmp") == 2
+        }
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        for place in ["docker:damaged", "ssh://web1/docker:damaged", "ssh://web1/docker:empty"] { assert err.contains("hound: $place: incomplete: ") }
+        assert err.contains("stops on 2026-12-23, but the container wrote until 2026-12-24.") && err.contains("is empty, but")
+    }
+}
+
+test "a container named beside all of them is copied once, and missed if it is not there" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/tmp")?
+        provide { Machines("unix:///var/run/docker.sock") } {
+            for at in ["docker:", "ssh://web1/docker:"] {
+                std.sys.Stdio.Capture.clear_stdout()
+                assert hound.run(["track", "req_8f2a", at.clone(), "${at}gone", "${at}api"], NOW, "/tmp") == 2
+                let out = std.sys.Stdio.Capture.stdout_text()?
+                assert std.text.join([p.clone() for p in out.split("docker:api:1 ")], "").len() + "docker:api:1 ".len() == out.len()
+                assert std.sys.Stdio.Capture.stderr_text()?.contains("${at}gone: Error response")
+            }
         }
     }
 }
