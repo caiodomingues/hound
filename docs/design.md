@@ -21,6 +21,7 @@ identifiers to follow, and showing the user what was not followed.
 | `report` | text and JSON output |
 | `tail` | one growing file: rotation, line numbers and which events are complete |
 | `live` | the trail over files that grow |
+| `feed` | makes the copies of remote logs grow |
 
 `trail.track(Query) -> Trail` does a whole run. `live.Live.new` takes over from there, and `Live.turn` does one
 step: it never waits, so tests drive it without time.
@@ -124,6 +125,20 @@ context opens a connection per command, so such a context is asked over hound's 
 
 **`docker logs --timestamps` is a format of its own.** Its lines look like any log with an ISO time, but Docker stamps
 each line of a stack trace. Only the source tells the two apart, so the file carries the fact and nothing is guessed.
+
+**Remote logs are followed by asking, not by listening.** `live` only sees files that grow, and `feed` makes them
+grow: it asks each machine what is new, and takes an answer only when it is whole, so a lost connection costs
+nothing but time. `docker logs --follow` per container would be quicker to tell, but several writers on one
+connection must be kept from cutting into each other's lines, which no tool found everywhere does well. A shell
+on the other side reads the questions and ends with its input, so nothing is left running there.
+
+- **What goes back into that shell** is numbers, and container names that need no quoting. File names are only
+  ever printed by it.
+- **Containers are asked for by line count and time.** `--tail` makes Docker read from the end of its file. With
+  `--since` alone it reads from the start, and never gets past a damaged record.
+- **The last second is asked for again** and compared line by line with what is known, because Docker mixes the two
+  outputs of a container slightly out of order.
+- **Files are matched by inode**, so the copies are renamed as the originals are, and `tail` sees a rotation.
 
 ## Synthesis decision
 

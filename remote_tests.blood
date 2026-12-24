@@ -91,7 +91,7 @@ test "places are told from paths, and nothing in them can pass for an option" {
 test "a container reads like a file, and its stack traces as one event" {
     provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Stdio.Capture } {
         std.sys.Fs.make_dir_all("/tmp")?
-        provide { Machines("unix:///var/run/docker.sock") } {
+        provide { Machines("unix:///var/run/docker.sock"), std.sys.Signals.Test } {
             assert hound.run(["track", "req_8f2a", "docker:api", "--since", "1h"], NOW, "/tmp") == 0
         }
         let out = std.sys.Stdio.Capture.stdout_text()?
@@ -106,7 +106,7 @@ test "a container reads like a file, and its stack traces as one event" {
 test "a trail crosses from a container to a file of another machine" {
     provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Stdio.Capture } {
         std.sys.Fs.make_dir_all("/tmp")?
-        provide { Machines("unix:///var/run/docker.sock") } {
+        provide { Machines("unix:///var/run/docker.sock"), std.sys.Signals.Test } {
             // One file there was out of reach.
             assert hound.run(["track", "req_8f2a", "ssh://web1/docker:", "ssh://web1:22/srv/it's here", "--since", "1h"], NOW, "/tmp") == 2
         }
@@ -125,22 +125,20 @@ test "a trail crosses from a container to a file of another machine" {
 test "what cannot be copied is said, and the rest is still searched" {
     provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Stdio.Capture } {
         std.sys.Fs.make_dir_all("/tmp")?
-        provide { Machines("unix:///var/run/docker.sock") } {
+        provide { Machines("unix:///var/run/docker.sock"), std.sys.Signals.Test } {
             assert hound.run(["track", "req_8f2a", "docker:gone", "ssh://down/var/log", "docker:api"], NOW, "/tmp") == 2
             assert std.sys.Stdio.Capture.stdout_text()?.contains("docker:api:1")
-            assert hound.run(["track", "req_8f2a", "docker:api", "--follow"], NOW, "/tmp") == 2
         }
         let err = std.sys.Stdio.Capture.stderr_text()?
         assert err.contains("hound: docker:gone: Error response from daemon: No such container: gone\n")
         assert err.contains("hound: ssh://down/var/log: ssh: connect to host down port 22: Connection refused\n")
-        assert err.contains("--follow reads only files on this machine")
     }
 }
 
 test "one connection serves all that is wanted of a machine, and of docker when its daemon is there" {
     provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Stdio.Capture } {
         std.sys.Fs.make_dir_all("/tmp")?
-        provide { Machines("ssh://web1") } {
+        provide { Machines("ssh://web1"), std.sys.Signals.Test } {
             assert hound.run(["track", "req_8f2a", "docker:api", "ssh://web1/docker:gone", "ssh://web1/srv", "docker:api"], NOW, "/tmp") == 2
         }
         let out = std.sys.Stdio.Capture.stdout_text()?
@@ -181,7 +179,7 @@ test "a stream is cut at its marks, however it is read" (seed: u64) {
 test "a log that Docker does not give whole is told" {
     provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Stdio.Capture } {
         std.sys.Fs.make_dir_all("/tmp")?
-        provide { Machines("unix:///var/run/docker.sock") } {
+        provide { Machines("unix:///var/run/docker.sock"), std.sys.Signals.Test } {
             assert hound.run(["track", "req_8f2a", "docker:api", "ssh://web1/docker:api"], NOW, "/tmp") == 0
             assert std.sys.Stdio.Capture.stderr_text()? == "hound: copying docker:api, ssh://web1/docker:api\n"
             assert hound.run(["track", "req_8f2a", "docker:damaged", "ssh://web1/docker:damaged"], NOW, "/tmp") == 2
@@ -195,7 +193,7 @@ test "a log that Docker does not give whole is told" {
 test "a container named beside all of them is copied once, and missed if it is not there" {
     provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Stdio.Capture } {
         std.sys.Fs.make_dir_all("/tmp")?
-        provide { Machines("unix:///var/run/docker.sock") } {
+        provide { Machines("unix:///var/run/docker.sock"), std.sys.Signals.Test } {
             for at in ["docker:", "ssh://web1/docker:"] {
                 std.sys.Stdio.Capture.clear_stdout()
                 assert hound.run(["track", "req_8f2a", at.clone(), "${at}gone", "${at}api"], NOW, "/tmp") == 2
@@ -210,7 +208,7 @@ test "a container named beside all of them is copied once, and missed if it is n
 test "only folders of runs that are over are swept" {
     provide { std.sys.MemFs } {
         for name in ["hound-copy-7-123", "hound-copy-43-123", "hound-copy-7", "hound-copy-7-x", "hound-copy-", "other-7-123"] { std.sys.Fs.make_dir_all("/tmp/$name/in")? }
-        provide { Machines("unix:///var/run/docker.sock") } { hound.remote.sweep("/tmp") }
+        provide { Machines("unix:///var/run/docker.sock"), std.sys.Signals.Test } { hound.remote.sweep("/tmp") }
         let left = [e.name.clone() for e in std.sys.Fs.list("/tmp")?]
         assert left.len() == 5 && !left.contains("hound-copy-7-123")
     }

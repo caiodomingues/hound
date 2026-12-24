@@ -1,0 +1,647 @@
+/// Goes on copying what Docker and other machines write, by asking them again and again. Each machine has one
+/// connection, and answers one question after another on it, so nothing there outlives the connection.
+namespace hound.feed
+
+/// Between two rounds of questions to a machine.
+priv const GAP_NS: u64 = 2_000_000_000
+/// Asking must stay a small part of the time of a machine that has other work: one in so many.
+priv const LIGHT: u64 = 20
+/// Firewalls that count connections, as `ufw limit` does, block the sixth within half a minute.
+priv const RETRY_NS: u64 = 30_000_000_000
+/// How often to ask which containers run.
+priv const NAMES_NS: u64 = 10_000_000_000
+/// Lines of a container to ask for. Docker finds these from the end of its files, so it neither reads all of a
+/// long log nor stops at a damaged record, as it does with `--since` alone.
+priv const LINES: u64 = 1_000
+/// The same when those did not reach back to what is known.
+priv const MANY_LINES: u64 = 100_000
+/// How far before the last known line to ask. The two outputs of a container are not quite in order.
+priv const OVERLAP_NS: i64 = 1_000_000_000
+/// Bytes of a file per round.
+priv const PIECE: u64 = 8_388_608
+
+/// What a round brought.
+pub struct News {
+    pub copies: Vec<hound.remote.Copy>
+    pub faults: Vec<hound.logs.Fault>
+    /// What became of connections.
+    pub notes: Vec<str>
+    /// There are files that were not there before.
+    pub fresh: bool
+    /// The next round should not wait.
+    pub soon: bool
+}
+
+pub fn News.none() -> hound.feed.News { News { copies: [], faults: [], notes: [], fresh: false, soon: false } }
+
+/// A container.
+priv struct Box {
+    place: hound.remote.Place
+    path: str
+    /// It has a file at `path` already.
+    begun: bool
+    /// The time of its last known line.
+    floor: i64
+    /// The times of the known lines from `OVERLAP_NS` before `floor` on, in their order.
+    recent: Vec<i64>
+    many: bool
+    /// Asked about by name, so also when it does not run.
+    named: bool
+    runs: bool
+    /// It has just stopped, so its last lines are still to come.
+    ending: bool
+}
+
+/// A file there, and its copy here.
+priv struct File { job: u64, inode: u64, path: str, size: u64, told: bool }
+
+/// The copy of a path there. `held` are the sizes of its files when following began.
+priv struct Tree { job: u64, root: str, listed: bool, held: Map<str, u64> }
+
+/// What is followed of one machine.
+pub struct Machine {
+    priv jobs: Vec<hound.remote.Job>
+    priv boxes: Vec<Box>
+    priv files: Vec<File>
+    priv trees: Vec<Tree>
+    /// Where new copies go: a prefix.
+    priv at: str
+    priv mark: str
+    priv from: i64
+    /// When the last round that was answered began, by the clock here.
+    priv good: i64
+    priv asides: u64
+}
+
+/// `copied` is what was copied of `jobs` from the time `now` on. New copies get names that start with `at`.
+pub fn Machine.new(move jobs: Vec<hound.remote.Job>, copied: [hound.remote.Copy], at: str, mark: str, window: hound.stamp.Window, now: i64, mut news: hound.feed.News) -> hound.feed.Machine needs { std.sys.Fs } {
+    let m = Machine { jobs, boxes: [], files: [], trees: [], at: at.clone(), mark: mark.clone(), from: window.from, good: now, asides: 0 }
+    for c in copied {
+        let .Some(p) = c.place else { continue }
+        if !c.docker || !m.asks_for(p) { continue }
+        let b = m.box(p)
+        b.path = c.path.clone()
+        b.begun = true
+        let known = stamps_at_end(c.path)
+        for s in known { b.floor = std.num.max(b.floor, s) }
+        // The copy may have ended early. What lies between was told to be missing.
+        if c.newest > b.floor { b.floor = c.newest } else { b.recent = known }
+        b.trim()
+        m.boxes.push(b)
+    }
+    for i in 0..m.jobs.len() {
+        let p = m.jobs[i].place.clone()
+        match p.what {
+            .Containers => {},
+            .Container { .. } => if m.find_box(p) is .Some(k) { m.boxes[k].named = true } else {
+                let b = m.box(p)
+                b.named = true
+                m.boxes.push(b)
+            },
+            .Path { .. } => {
+                let root: Option<str> = .None
+                for c in copied { if c.place is .Some(q) { if q == p { root = .Some(c.path.clone()) } } }
+                let held: Map<str, u64> = Map.new()
+                if root is .Some(r) { sizes(r, "", mut held) } else {
+                    let r = "$at-$i.d"
+                    try { std.sys.Fs.make_dir_all(r)? } catch { std.sys.IoError { kind, .. } => {
+                        news.faults.push(fault(p.show(), "no folder for the copy: ${hound.logs.why_failed(kind)}"))
+                        continue
+                    } }
+                    news.copies.push(hound.remote.Copy { path: r.clone(), label: p.label(), docker: false, place: .Some(p.clone()) })
+                    root = .Some(r)
+                }
+                if root is .Some(r) { m.trees.push(Tree { job: i, root: r.clone(), listed: false, held }) }
+            },
+        }
+    }
+    m
+}
+
+priv fn Machine.asks_for(m: Machine, p: hound.remote.Place) -> bool {
+    for j in m.jobs {
+        if j.place == p { return true }
+        if j.place.what is .Containers && p.what is .Container { .. } && j.place.host == p.host && j.place.port == p.port { return true }
+    }
+    false
+}
+
+priv fn Machine.box(m: Machine, p: hound.remote.Place) -> Box {
+    Box { place: p.clone(), path: "${m.at}-c${m.boxes.len()}", begun: false, floor: if m.from > 0 { m.from - 1 } else { 0 }, recent: [], many: false, named: false, runs: true, ending: false }
+}
+
+priv fn Machine.find_box(m: Machine, p: hound.remote.Place) -> Option<u64> {
+    for i in 0..m.boxes.len() { if m.boxes[i].place == p { return .Some(i) } }
+    .None
+}
+
+priv fn Box.trim(mut b: Box) { b.recent = [s for s in b.recent if s >= b.floor - OVERLAP_NS] }
+
+priv fn fault(path: str, why: str) -> hound.logs.Fault { hound.logs.Fault { path: path.clone(), why: why.clone(), failed: true } }
+
+/// The times of the lines at the end of the copy of a container, as many as may matter.
+priv fn stamps_at_end(path: str) -> Vec<i64> needs { std.sys.Fs } {
+    let want: u64 = 1_048_576
+    loop {
+        let d = std.bytes.Bytes.new()
+        let len: u64 = 0
+        try {
+            let fd = std.sys.Fs.open(path, .Read)?
+            defer std.sys.Fs.close_quiet(move fd)
+            len = std.sys.Fs.size(fd)?
+            let _ = std.sys.Fs.read_at(fd, len - std.num.min(len, want), std.num.min(len, want), mut d)?
+        } catch { std.sys.IoError { .. } => { return [] } }
+        let all: [u8] = d
+        // The first line may be cut.
+        let from = if want >= len { 0 } else { std.num.min(hound.logs.line_end(all, 0) + 1, all.len()) }
+        let times = [e.ns for e in entries(all[from..all.len()])]
+        let last: i64 = 0
+        for t in times { last = std.num.max(last, t) }
+        if want >= len || (times.len() > 0 && times[0] < last - OVERLAP_NS) { return [t for t in times if t >= last - OVERLAP_NS] }
+        want *= 8
+    }
+}
+
+/// A line of `docker logs --timestamps` with its line break, and what follows it without a time.
+@derive(Copy)
+priv struct Entry { from: u64, to: u64, ns: i64 }
+
+/// A last line without a line break is left out: the rest of it is still to come.
+priv fn entries(d: [u8]) -> Vec<Entry> {
+    let out: Vec<Entry> = []
+    let pos: u64 = 0
+    while pos < d.len() {
+        let end = hound.logs.line_end(d, pos)
+        if end >= d.len() { break }
+        if hound.stamp.docker_stamp(d[pos..end]) is .Some(s) {
+            out.push(Entry { from: pos, to: end + 1, ns: s.ns })
+        } else if out.len() > 0 {
+            out[out.len() - 1].to = end + 1
+        }
+        pos = end + 1
+    }
+    out
+}
+
+/// Of the files below `dir`, by their path from the first one on.
+priv fn sizes(dir: str, rel: str, mut out: Map<str, u64>) needs { std.sys.Fs } {
+    let there = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => { return } }
+    for e in there {
+        let path = "$dir/${e.name}"
+        if e.kind is .Dir {
+            sizes(path, "$rel${e.name}/", mut out)
+        } else {
+            out.insert("$rel${e.name}", hound.remote.size(path))
+        }
+    }
+}
+
+/// The questions of a round, a line each. `names` asks which containers run, too. Of what came from that
+/// machine they hold numbers, and names that need no quoting, since a shell reads them there.
+pub fn Machine.ask(mut m: hound.feed.Machine, names: bool, now: i64) -> Vec<str> {
+    let out: Vec<str> = []
+    if names { for i in 0..m.jobs.len() { if m.jobs[i].place.what is .Containers { out.push("n $i") } } }
+    for i in 0..m.boxes.len() {
+        let b = m.boxes[i]
+        if !b.named && !b.runs && !b.ending { continue }
+        let .Container { name } = b.place.what else { continue }
+        out.push("d $i ${if b.many { MANY_LINES } else { LINES }} ${seconds(b.floor - OVERLAP_NS)} $name")
+        m.boxes[i].ending = false
+    }
+    for i in 0..m.files.len() {
+        if m.files[i].told { continue }
+        out.push("s ${m.files[i].job} ${m.files[i].inode} ${m.files[i].size}")
+        m.files[i].told = true
+    }
+    let minutes = std.num.max(0, now - m.good) / 60_000_000_000 + 2
+    for t in m.trees { out.push(if t.listed { "f ${t.job} $minutes" } else { "l ${t.job}" }) }
+    out.push(".")
+    out
+}
+
+/// A new connection knows nothing.
+priv fn Machine.forget(mut m: Machine) { for f in mut m.files { f.told = false } }
+
+/// As Docker takes a time.
+priv fn seconds(ns: i64) -> str {
+    if ns <= 0 { return "0" }
+    let rest = "${ns % 1_000_000_000}"
+    let zeros: str = "000000000"
+    "${ns / 1_000_000_000}.${zeros[0..9 - rest.len()]}$rest"
+}
+
+/// Whether a round of `m` ends `d`.
+pub fn Machine.is_whole(m: hound.feed.Machine, d: [u8]) -> bool { std.bytes.ends_with(d, "\n${m.mark} .\n") }
+
+/// Adds to the copies what is new in the answers `d` to a round that began at `now`. Of a round that broke
+/// off nothing may be taken: the next one brings it all.
+pub fn Machine.take(mut m: hound.feed.Machine, d: [u8], now: i64, mut news: hound.feed.News) needs { std.sys.Fs } {
+    let mark = "\n${m.mark} "
+    let log: Option<(u64, u64, u64)> = .None
+    let at = std.bytes.find(d, 0, d.len(), mark)
+    while at < d.len() {
+        let end = hound.logs.line_end(d, at + mark.len())
+        if end >= d.len() { break }
+        let next = std.bytes.find(d, end, d.len(), mark)
+        let from = std.num.min(end + 1, next)
+        let head = std.text.from_utf8_lossy(d[at + mark.len()..end])
+        let w: Vec<str> = [x.clone() for x in head.split(" ")]
+        at = next
+        if w.len() < 2 { continue }
+        let .Some(i) = number(w[1]) else { continue }
+        match w[0] {
+            "n" => m.take_names(i, d[from..next]),
+            "d" => { log = .Some((i, from, next)) },
+            "x" => if log is .Some(l) {
+                if l.0 == i && i < m.boxes.len() && w.len() > 2 { m.take_log(i, d[l.1..l.2], w[2] == "0", mut news) }
+                log = .None
+            },
+            "l" => {
+                m.take_list(i, d[from..next])
+                news.soon = true
+            },
+            "f" => if w.len() > 4 {
+                let name = std.bytes.find(head, 0, head.len(), " ./")
+                if number(w[2]) is .Some(inode) && number(w[3]) is .Some(start) && name < head.len() {
+                    m.take_file(i, inode, start, head[name + 3..head.len()].clone(), d[from..next], mut news)
+                }
+            },
+            _ => {},
+        }
+        if w[0] == "n" { news.soon = true }
+    }
+    m.good = now
+}
+
+priv fn number(text: str) -> Option<u64> { if hound.remote.is_number(text) && text.len() < 19 { .Some(hound.remote.number(text)) } else { .None } }
+
+/// The containers that run, one a line.
+priv fn Machine.take_names(mut m: Machine, job: u64, d: [u8]) {
+    if job >= m.jobs.len() { return }
+    let all = m.jobs[job].place.clone()
+    let there: Set<str> = Set.new()
+    for line in std.text.from_utf8_lossy(d).split("\n") { if hound.remote.is_name(line.trim()) { let _ = there.insert(line.trim().clone()) } }
+    // Docker always says at least how it failed.
+    if there.is_empty() { return }
+    for i in 0..m.boxes.len() {
+        if m.boxes[i].place.host != all.host || m.boxes[i].place.port != all.port { continue }
+        let .Container { name } = m.boxes[i].place.what else { continue }
+        let runs = there.remove(name)
+        if m.boxes[i].runs && !runs { m.boxes[i].ending = true }
+        m.boxes[i].runs = runs
+    }
+    for name in there.items_view() {
+        let b = m.box(hound.remote.Place { host: all.host.clone(), port: all.port.clone(), what: .Container { name: name.clone() } })
+        m.boxes.push(b)
+    }
+}
+
+/// What `docker logs` printed about a container.
+priv fn Machine.take_log(mut m: Machine, i: u64, d: [u8], good: bool, mut news: News) needs { std.sys.Fs } {
+    let title = m.boxes[i].place.show()
+    if !good {
+        news.faults.push(fault(title, std.text.from_utf8_lossy(d[0..hound.logs.line_end(d, 0)]).trim().clone()))
+        return
+    }
+    let b = m.boxes[i].clone()
+    let all = entries(d)
+    let got = [e for e in all if e.ns >= b.floor - OVERLAP_NS]
+    let follows = b.recent.len() > 0 && got.len() >= b.recent.len()
+    for k in 0..b.recent.len() { if follows && got[k].ns != b.recent[k] { follows = false } }
+    let new: Vec<Entry> = []
+    if follows {
+        for k in b.recent.len()..got.len() { new.push(got[k]) }
+    } else {
+        let short = b.floor > 0 && got.len() > 0 && got.len() == all.len() && all.len() >= LINES && got[0].ns > b.floor
+        if short && !b.many {
+            m.boxes[i].many = true
+            news.soon = true
+            return
+        }
+        if short && all.len() >= MANY_LINES { news.faults.push(fault(title, "lines were missed: it writes faster than they can be fetched")) }
+        // Another container by this name, or one whose older lines Docker has let go.
+        for e in got { if e.ns > b.floor { new.push(e) } }
+    }
+    m.boxes[i].many = false
+    if new.is_empty() { return }
+    let text = std.bytes.Bytes.new()
+    for e in new { text.push_bytes(d[e.from..e.to]) }
+    if !write(b.path, text, title, mut news) { return }
+    if !b.begun {
+        news.copies.push(hound.remote.Copy { path: b.path.clone(), label: b.place.label(), docker: true, place: .Some(b.place.clone()) })
+        news.fresh = true
+        m.boxes[i].begun = true
+    }
+    for e in new {
+        m.boxes[i].recent.push(e.ns)
+        m.boxes[i].floor = std.num.max(m.boxes[i].floor, e.ns)
+    }
+    m.boxes[i].trim()
+}
+
+/// Appends. False if it did not go well.
+priv fn write(path: str, text: [u8], title: str, mut news: News) -> bool needs { std.sys.Fs } {
+    try {
+        hound.remote.append(path, text)?
+        true
+    } catch { std.sys.IoError { kind, .. } => {
+        news.faults.push(fault(title, "the copy cannot be written: ${hound.logs.why_failed(kind)}"))
+        false
+    } }
+}
+
+/// The files there, as `ls -dLlni` lists them. Tells which of them the copies are of.
+priv fn Machine.take_list(mut m: Machine, job: u64, d: [u8]) {
+    let .Some(t) = m.tree(job) else { return }
+    m.trees[t].listed = true
+    for l in std.text.from_utf8_lossy(d).split("\n") {
+        let line = l.clone()
+        let name = std.bytes.find(line, 0, line.len(), " ./")
+        if name == line.len() { continue }
+        let before = line[0..name].clone()
+        let w: Vec<str> = []
+        for x in before.split(" ") { if !x.is_empty() { w.push(x.clone()) } }
+        if w.len() < 6 { continue }
+        let .Some(inode) = number(w[0]) else { continue }
+        let .Some(size) = number(w[5]) else { continue }
+        let rel = line[name + 3..line.len()].clone()
+        let .Some(held) = m.trees[t].held.lookup(rel) else { continue }
+        // Else it was emptied or replaced since.
+        if size >= held { m.files.push(File { job, inode, path: "${m.trees[t].root}/$rel", size: held, told: false }) }
+    }
+    m.trees[t].held = Map.new()
+}
+
+priv fn Machine.tree(m: Machine, job: u64) -> Option<u64> {
+    for i in 0..m.trees.len() { if m.trees[i].job == job { return .Some(i) } }
+    .None
+}
+
+/// What the file `inode`, now called `rel`, holds from `start` on.
+priv fn Machine.take_file(mut m: Machine, job: u64, inode: u64, start: u64, rel: str, d: [u8], mut news: News) needs { std.sys.Fs } {
+    let .Some(t) = m.tree(job) else { return }
+    let title = "${m.jobs[job].place.label()}$rel"
+    if !is_inside(rel) { return }
+    let path = "${m.trees[t].root}/$rel"
+    let known: Option<u64> = .None
+    for i in 0..m.files.len() { if m.files[i].job == job && m.files[i].inode == inode { known = .Some(i) } }
+    if known is .Some(k) {
+        if start != m.files[k].size && start > 0 {
+            m.files[k].told = false
+            return
+        }
+    } else if start > 0 { return }
+    try {
+        if known is .Some(k) {
+            if start == 0 && m.files[k].size > 0 {
+                // Emptied. The old copy may hold lines that were not read yet, and in place of it the new one
+                // could pass for more of the same.
+                let old = m.files[k].path.clone()
+                m.put_aside(old)?
+                m.files[k].size = 0
+                m.files[k].path = path.clone()
+                m.put_aside(path)?
+                m.files[k].path = path.clone()
+                news.fresh = true
+            } else if m.files[k].path != path {
+                m.put_aside(path)?
+                std.sys.Fs.rename(m.files[k].path, path)?
+                m.files[k].path = path.clone()
+                news.fresh = true
+            }
+        } else {
+            m.put_aside(path)?
+            let slash = path.len()
+            while path.byte(slash - 1) != '/' { slash -= 1 }
+            std.sys.Fs.make_dir_all(path[0..slash - 1].clone())?
+            known = .Some(m.files.len())
+            m.files.push(File { job, inode, path: path.clone(), size: 0, told: false })
+            news.fresh = true
+        }
+    } catch { std.sys.IoError { kind, .. } => {
+        news.faults.push(fault(title, "the copy cannot be written: ${hound.logs.why_failed(kind)}"))
+        return
+    } }
+    let .Some(k) = known else { return }
+    if !write(path, d, title, mut news) { return }
+    m.files[k].size = start + d.len()
+    m.files[k].told = false
+    if d.len() >= PIECE { news.soon = true }
+}
+
+/// Renames the copy at `path`, if there is one.
+priv fn Machine.put_aside(mut m: Machine, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? { return }
+    m.asides += 1
+    let to = "$path.was-${m.asides}"
+    std.sys.Fs.rename(path, to)?
+    for i in 0..m.files.len() { if m.files[i].path == path { m.files[i].path = to.clone() } }
+}
+
+/// Whether a path from another machine stays below where it is put.
+priv fn is_inside(rel: str) -> bool {
+    if rel.is_empty() || rel.starts_with("/") || rel.contains("\\") || rel.contains(":") { return false }
+    for part in rel.split("/") { if part == ".." || part.is_empty() { return false } }
+    true
+}
+
+/// Answers questions from its input until that ends, which it does when hound or the connection does.
+pub fn Machine.script(m: hound.feed.Machine) -> str {
+    let go = ""
+    for i in 0..m.jobs.len() {
+        if m.jobs[i].place.what is .Path { path } { go.push("$i) p=${hound.remote.quoted(path)};; ") }
+    }
+    let skip = std.text.join(["! -name '$n'" for n in ["*.journal", "*.journal~", "btmp*", "wtmp*", "lastlog", "*.gz", "*.xz", "*.bz2", "*.zst", "*.zip"]], " ")
+    "export LC_ALL=C; unset TIME_STYLE; nl='\n'; part() { printf '\\n%s %s\\n' '${m.mark}' \"$$1\"; }; go() { case $$1 in $go*) return 1;; esac; if [ -d \"$$p\" ]; then cd \"$$p\" && b=; else b=./$$(basename \"$$p\"); cd \"$$(dirname \"$$p\")\"; fi 2>/dev/null; }; list() { if [ -z \"$$b\" ]; then find -H . $skip -type f \"$$@\" -exec ls -dLlni {} +; else find -H \"$$b\" \"$$b.1\" -type f \"$$@\" -exec ls -dLlni {} +; fi 2>/dev/null; }; see() { i=$$1; z=$$6; case \"$$i$$z\" in ''|*[!0-9]*) return;; esac; eval \"o=\\$${s_$${j}_$$i:-0}\"; if [ \"$$z\" = \"$$o\" ] || [ ! -r \"$$n\" ]; then return; fi; [ \"$$z\" -lt \"$$o\" ] && o=0; c=$$((z-o)); [ \"$$c\" -gt $PIECE ] && c=$PIECE; part \"f $$j $$i $$o $$n\"; tail -c +$$((o+1)) \"$$n\" 2>/dev/null | head -c \"$$c\"; }; while read -r k a b c d; do case $$k in n) part \"n $$a\"; docker ps --format '{{.Names}}' 2>/dev/null </dev/null;; d) part \"d $$a\"; docker logs --timestamps --tail \"$$b\" --since \"$$c\" \"$$d\" 2>&1 </dev/null; part \"x $$a $$?\";; s) eval \"s_$${a}_$$b=$$c\";; l) part \"l $$a\"; (go \"$$a\" && list) </dev/null;; f) (j=$$a; m=$$b; go \"$$a\" || exit; set -f; IFS=$$nl; for x in $$(list -mmin \"-$$m\"); do n=\"./$${x#* ./}\"; IFS=' '; see $$x; IFS=$$nl; done) </dev/null;; .) part .;; esac; done"
+}
+
+/// Everything that is followed elsewhere.
+pub struct Feed {
+    priv links: Vec<Link>
+    /// Holds the answers of Docker here.
+    priv folder: str
+    priv told: Set<str>
+}
+
+priv struct Link {
+    machine: Machine
+    /// `.None` for this one.
+    title: Option<str>
+    wire: Option<std.sys.IoChild>
+    got: std.bytes.Bytes
+    /// When the round on its way was asked for.
+    sent: Option<u64>
+    /// The same by the clock on the wall.
+    began: i64
+    next: u64
+    names_at: u64
+    lost: bool
+    dead: bool
+}
+
+pub fn Feed.none() -> hound.feed.Feed { Feed { links: [], folder: "", told: Set.new() } }
+
+/// Goes on where `c`, copied into `folder` from the time `now` on, ended.
+pub fn Feed.start(mut f: hound.feed.Feed, c: hound.remote.Copies, folder: str, window: hound.stamp.Window, now: i64, mut news: hound.feed.News) needs { std.sys.Fs, std.sys.Process } {
+    f.folder = folder.clone()
+    let here: Vec<hound.remote.Job> = []
+    let groups: Vec<Vec<hound.remote.Job>> = []
+    for g in hound.remote.by_machine([j.clone() for j in c.jobs]) { if g[0].host.is_some() { groups.push(g.clone()) } else { for j in g { here.push(j.clone()) } } }
+    if here.len() > 0 { groups.push(here) }
+    for g in move groups {
+        let title: Option<str> = .None
+        if g[0].host is .Some(h) { title = .Some("ssh://$h${if g[0].port.is_empty() { "" } else { ":${g[0].port}" }}") }
+        let m = Machine.new(move g, c.made, "$folder/new-${f.links.len()}", "hound-part-${std.sys.Process.pid()}-$now", window, now, mut news)
+        f.links.push(Link { machine: m, title, wire: .None, got: std.bytes.Bytes.new(), sent: .None, began: now, next: 0, names_at: 0, lost: false, dead: false })
+    }
+}
+
+/// Whether nothing can come any more.
+pub fn Feed.is_dead(f: hound.feed.Feed) -> bool {
+    for l in f.links { if !l.dead { return false } }
+    f.links.len() > 0
+}
+
+/// Takes what has come, and asks for more when it is time. `now` is the time of day.
+pub fn Feed.pump(mut f: hound.feed.Feed, now: i64) -> hound.feed.News needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    let news = News.none()
+    for i in 0..f.links.len() {
+        if f.links[i].dead { continue }
+        if f.links[i].title.is_some() { f.links[i].pump(mut news, now) } else { f.links[i].ask_here(f.folder, mut news, now) }
+    }
+    // What lasts is told once.
+    let faults = move std.mem.replace(mut news.faults, [])
+    for x in move faults { if f.told.insert("${x.path}: ${x.why}") { news.faults.push(x) } }
+    news
+}
+
+priv fn Link.questions(mut l: Link, now: i64) -> Vec<str> needs { std.sys.Clock } {
+    let t = std.sys.Clock.now()
+    let names = l.names_at == 0 || t - l.names_at >= NAMES_NS
+    if names { l.names_at = t }
+    l.sent = .Some(t)
+    l.began = now
+    l.machine.ask(names, now)
+}
+
+/// The round is over.
+priv fn Link.finish(mut l: Link, mut news: News) needs { std.sys.Clock, std.sys.Fs } {
+    let own = News.none()
+    l.machine.take(l.got, l.began, mut own)
+    l.got.clear()
+    let t = std.sys.Clock.now()
+    let took = if l.sent is .Some(s) { t - s } else { 0 }
+    l.sent = .None
+    l.next = if own.soon { t } else { t + std.num.max(GAP_NS, took * LIGHT) }
+    for c in move own.copies { news.copies.push(c) }
+    for x in move own.faults { news.faults.push(x) }
+    if own.fresh { news.fresh = true }
+}
+
+priv fn Link.hold(mut l: Link, move wire: Option<std.sys.IoChild>) needs { std.sys.Process } {
+    if std.mem.replace(mut l.wire, move wire) is .Some(old) { old.abort() }
+}
+
+priv fn Link.pump(mut l: Link, mut news: News, now: i64) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    if l.sent.is_none() {
+        if std.sys.Clock.now() < l.next { return }
+        if l.wire.is_none() {
+            let cmd = hound.remote.ssh(l.machine.jobs[0], l.machine.script(), .Capture, true)
+            l.machine.forget()
+            l.names_at = 0
+            let made: Option<std.sys.IoChild> = try { Option.Some(std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?) } catch { std.sys.IoError { kind, .. } => {
+                l.dead = true
+                if l.title is .Some(t) { news.notes.push("$t: ssh cannot be run: ${hound.logs.why_failed(kind)}") }
+                .None
+            } }
+            l.hold(move made)
+            if l.dead { return }
+        }
+        let text = ""
+        for q in l.questions(now) { text.push("$q\n") }
+        let sent = false
+        if std.mem.replace(mut l.wire, .None) is .Some(w) {
+            sent = try {
+                w.write_all(text)?
+                true
+            } catch { std.sys.IoError { .. } => false }
+            l.hold(.Some(w))
+        }
+        if !sent {
+            l.lose(mut news)
+            return
+        }
+    }
+    let ended = false
+    if std.mem.replace(mut l.wire, .None) is .Some(w) {
+        loop {
+            let n = try { w.read_stdout_within(mut l.got, 0)? } catch { std.sys.IoError { kind, .. } => {
+                if !(kind is .TimedOut) { ended = true }
+                break
+            } }
+            if n == 0 {
+                ended = true
+                break
+            }
+        }
+        l.hold(.Some(w))
+    }
+    if l.machine.is_whole(l.got) {
+        if l.lost { if l.title is .Some(t) { news.notes.push("$t: connected again") } }
+        l.lost = false
+        l.finish(mut news)
+    } else if ended { l.lose(mut news) }
+}
+
+/// The connection is gone.
+priv fn Link.lose(mut l: Link, mut news: News) needs { std.sys.Clock, std.sys.Process } {
+    let why = "the connection ended"
+    if std.mem.replace(mut l.wire, .None) is .Some(w) {
+        let said = std.bytes.Bytes.new()
+        loop {
+            let n = try { w.read_stderr_within(mut said, 500_000_000)? } catch { std.sys.IoError { .. } => 0 }
+            if n == 0 { break }
+        }
+        w.abort()
+        for line in std.text.from_utf8_lossy(said).split("\n") { if !line.trim().is_empty() { why = line.trim().clone() } }
+    }
+    l.got.clear()
+    l.sent = .None
+    l.next = std.sys.Clock.now() + RETRY_NS
+    // Trying again cannot help, and may get this machine banned.
+    l.dead = why.contains("Permission denied") || why.contains("Host key verification failed")
+    let .Some(t) = l.title else { return }
+    if l.dead { news.notes.push("$t: no longer followed: $why") } else if !l.lost { news.notes.push("$t: $why; trying again every ${RETRY_NS / 1_000_000_000} s") }
+    l.lost = true
+}
+
+/// A round with Docker on this machine.
+priv fn Link.ask_here(mut l: Link, folder: str, mut news: News, now: i64) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    if std.sys.Clock.now() < l.next { return }
+    let mark = l.machine.mark.clone()
+    let at = "$folder/answer"
+    for q in l.questions(now) {
+        let w: Vec<str> = [x.clone() for x in q.split(" ")]
+        if w[0] == "." { break }
+        l.got.push_str("\n$mark ${w[0]} ${w[1]}\n")
+        let args: Vec<str> = if w[0] == "n" { ["ps", "--format", "{{.Names}}"] } else { ["logs", "--timestamps", "--tail", w[2].clone(), "--since", w[3].clone(), w[4].clone()] }
+        let good = try {
+            let cmd = hound.remote.command("docker", args, "", .File { path: at.clone() })
+            let o = std.sys.Process.run_status(if w[0] == "n" { cmd } else { std.sys.Command { stderr: .MergeStdout, ..cmd } })?
+            l.got.push_bytes(std.sys.Fs.read(at)?)
+            o.status is .Code { code: 0 }
+        } catch { std.sys.IoError { .. } => false }
+        if w[0] == "d" { l.got.push_str("\n$mark x ${w[1]} ${if good { "0" } else { "1" }}\n") }
+    }
+    l.got.push_str("\n$mark .\n")
+    l.finish(mut news)
+}
+
+/// Ends the connections, and with them what runs on the other side.
+pub fn Feed.close(move f: hound.feed.Feed) needs { std.sys.Process } {
+    let Feed { links, folder: _, told: _ } = move f
+    for l in move links {
+        let Link { wire, machine: _, title: _, got: _, sent: _, began: _, next: _, names_at: _, lost: _, dead: _ } = move l
+        if move wire is .Some(w) { w.abort() }
+    }
+}

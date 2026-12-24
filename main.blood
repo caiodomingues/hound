@@ -19,7 +19,7 @@ pub enum Hound {
         since: Option<str>,
         @cli.Command(help: "Only up to this time")
         until: Option<str>,
-        @cli.Command(help: "Then keep reading what is added to the files, until Ctrl+C")
+        @cli.Command(help: "Then keep reading what is added to the logs, until Ctrl+C")
         follow: bool,
         @cli.Command(help: "Print one JSON object per line")
         json: bool,
@@ -28,7 +28,7 @@ pub enum Hound {
 
 /// Grep's convention: 0 found, 1 nothing found, 2 when an input could not be read or was misused.
 /// `now` is the time `--since 2h` counts from, in nanoseconds. `temp` is where copies of remote logs go.
-pub fn run(args: Vec<str>, now: i64, temp: str) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+pub fn run(args: Vec<str>, now: i64, temp: str) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks } {
     try {
         let .Track { scent, paths, hops, through, zone, since, until, follow, json } = cli.parse<hound.Hound>(args)?
         let z = hound.stamp.Zone.parse(zone)?
@@ -44,29 +44,47 @@ pub fn run(args: Vec<str>, now: i64, temp: str) -> u8 needs { std.sys.Clock, std
         let local: Vec<str> = if paths.is_empty() { ["."] } else { [] }
         let places: Vec<hound.remote.Place> = []
         for p in paths { if hound.remote.parse(p)? is .Some(r) { places.push(r) } else { local.push(p.clone()) } }
-        if follow && places.len() > 0 {
-            std.sys.Stdio.eprintln("hound: --follow reads only files on this machine, not docker: or ssh://")
-            return 2
-        }
         let q = hound.trail.Query { scent: hound.pivot.of_scent(scent)?, paths: local, hops, through: allowed, zone: z, window }
         let folder: Option<str> = .None
         defer { if folder is .Some(f) { hound.remote.discard(f) } }
         let faults: Vec<hound.logs.Fault> = []
+        let feed = hound.feed.Feed.none()
+        defer feed.close()
+        // Ends the run in good order, so that no copy stays. Threads made before would not know of it.
+        let stop: Option<std.sys.SignalWatcher> = if places.len() > 0 { watch() } else { .None }
         if places.len() > 0 {
             hound.remote.sweep(temp)
             let at = try { hound.remote.folder(temp, now)? } catch {
                 std.sys.IoError { kind, .. } => {
+                    unwatch(move stop)
                     std.sys.Stdio.eprintln("hound: no folder for copies in $temp: ${hound.logs.why_failed(kind)}")
                     return 2
                 },
             }
             folder = .Some(at.clone())
             std.sys.Stdio.eprintln("hound: copying ${std.text.join([p.show() for p in places], ", ")}")
-            let c = hound.remote.copy(places, at, window, now)
-            q.copies = move c.made
-            faults = move c.faults
+            let c = copy(places, at, window, now, stop)
+            if c.1 {
+                unwatch(move stop)
+                return ENDED
+            }
+            if follow {
+                let news = hound.feed.News.none()
+                feed.start(c.0, at, window, now, mut news)
+                for x in move news.copies { c.0.made.push(x) }
+                for x in move news.faults { c.0.faults.push(x) }
+            }
+            q.copies = move c.0.made
+            faults = move c.0.faults
         }
         let t = hound.trail.track(q)
+        if is_told(stop) {
+            unwatch(move stop)
+            return ENDED
+        }
+        // A report may wait long for its reader.
+        let still = kept_if(follow, move stop)
+        defer unwatch(move still)
         for f in t.faults { faults.push(f.clone()) }
         let failed = false
         for f in faults {
@@ -85,8 +103,7 @@ pub fn run(args: Vec<str>, now: i64, temp: str) -> u8 needs { std.sys.Clock, std
             let l = hound.live.Live.new(move q, move t)
             std.sys.Stdio.eprintln("hound: following ${l.width()} files; Ctrl+C ends it")
             if some && !json { std.sys.Stdio.write_out("\n")? }
-            hound.live.follow(mut l, mut out)?
-            return 0
+            return match hound.live.follow(mut l, mut out, mut feed, still)? { .Unread => 0, .Told => ENDED, .Nothing => 2 }
         }
         if failed { 2 } else if !t.is_empty() { 0 } else { 1 }
     } catch {
@@ -99,11 +116,54 @@ pub fn run(args: Vec<str>, now: i64, temp: str) -> u8 needs { std.sys.Clock, std
     }
 }
 
+/// What a shell reports of a program ended by Ctrl+C.
+priv const ENDED: u8 = 130
+
+priv fn watch() -> Option<std.sys.SignalWatcher> needs { std.sys.Signals } {
+    try { Option.Some(std.sys.Signals.open([.Int, .Term, .Hup])?) } catch { std.sys.IoError { .. } => .None }
+}
+
+priv fn unwatch(move w: Option<std.sys.SignalWatcher>) needs { std.sys.Signals } {
+    if move w is .Some(some) { try { std.sys.Signals.close(move some)? } catch { std.sys.IoError { .. } => { return } } }
+}
+
+priv fn kept_if(wanted: bool, move w: Option<std.sys.SignalWatcher>) -> Option<std.sys.SignalWatcher> needs { std.sys.Signals } {
+    if wanted { return move w }
+    unwatch(move w)
+    .None
+}
+
+/// Copies, and tells whether `stop` put an end to that.
+priv fn copy(places: [hound.remote.Place], folder: str, window: hound.stamp.Window, now: i64, stop: Option<std.sys.SignalWatcher>) -> (hound.remote.Copies, bool) needs { std.sys.Fs, std.sys.Process, std.sys.Signals, std.tasks.Tasks } {
+    let halt = std.sync.Atomic.new<bool>(false)
+    let done = std.sync.Atomic.new<bool>(false)
+    let c = scope {
+        let work = fork {
+            let c = hound.remote.copy(places, folder, window, now, halt)
+            done.store(true, .Release)
+            c
+        }
+        while !done.load(.Acquire) {
+            if stop is .Some(w) {
+                let told = try { std.sys.Signals.wait(w, .Some(20_000_000))?.is_some() } catch { std.sys.IoError { .. } => { break } }
+                if told { halt.store(true, .Relaxed) }
+            } else { break }
+        }
+        work.join_ok()
+    }
+    (c, halt.load(.Relaxed) || is_told(stop))
+}
+
+priv fn is_told(w: Option<std.sys.SignalWatcher>) -> bool needs { std.sys.Signals } {
+    let .Some(some) = w else { return false }
+    try { std.sys.Signals.try_recv(some)?.is_some() } catch { std.sys.IoError { .. } => false }
+}
+
 priv fn temp() -> str needs { std.sys.Env } {
     for name in ["TMPDIR", "TEMP", "TMP"] { if std.sys.Env.var(name) is .Some(v) { if !v.is_empty() { return v.replace("\\", "/") } } }
     if std.os.target() is .Windows { "C:/Windows/Temp" } else { "/tmp" }
 }
 
-pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio } {
     provide { std.tasks.Tasks = std.tasks.PoolTasks } { run(std.os.args(), std.sys.Clock.wall().ns, temp()) }
 }

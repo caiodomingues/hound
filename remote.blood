@@ -30,9 +30,15 @@ pub struct Copy {
     pub label: str
     /// It is the output of `docker logs --timestamps`.
     pub docker: bool
+    /// Where it came from, for whoever goes on reading there.
+    pub place: Option<hound.remote.Place> = .None
+    /// When the container last wrote, as Docker told before the copy.
+    pub newest: i64 = 0
 }
 
 pub struct Copies {
+    /// What was asked for, once each, with the machine to ask.
+    pub jobs: Vec<hound.remote.Job>
     pub made: Vec<hound.remote.Copy>
     pub faults: Vec<hound.logs.Fault>
 }
@@ -79,7 +85,7 @@ priv fn containers(text: str) -> What fails { hound.remote.BadPlace } {
 }
 
 /// What Docker allows, so it needs no quoting either.
-priv fn is_name(name: str) -> bool { !name.is_empty() && !name.starts_with("-") && !name.starts_with(".") && is_made_of(name, "._-") }
+pub fn is_name(name: str) -> bool { !name.is_empty() && !name.starts_with("-") && !name.starts_with(".") && is_made_of(name, "._-") }
 
 priv fn is_made_of(text: [u8], others: [u8]) -> bool {
     for c in text {
@@ -89,13 +95,13 @@ priv fn is_made_of(text: [u8], others: [u8]) -> bool {
     true
 }
 
-priv fn is_number(text: [u8]) -> bool {
+pub fn is_number(text: [u8]) -> bool {
     for c in text { if c < '0' || c > '9' { return false } }
     text.len() > 0
 }
 
 /// Of few enough digits, all of them checked.
-priv fn number(digits: [u8]) -> u64 {
+pub fn number(digits: [u8]) -> u64 {
     let n: u64 = 0
     for c in digits { n = n * 10 + (c - '0').to_u64() }
     n
@@ -109,7 +115,7 @@ pub fn Place.show(p: hound.remote.Place) -> str {
 }
 
 /// `api` of a container, or `web1:` before the names of files.
-priv fn Place.label(p: Place) -> str {
+pub fn Place.label(p: hound.remote.Place) -> str {
     let host = if p.host is .Some(h) { "$h:" } else { "" }
     match p.what { .Container { name } => "${host}docker:$name", _ => host }
 }
@@ -156,20 +162,22 @@ priv fn is_running(pid: u64) -> bool needs { std.sys.Process } {
 }
 
 /// A place, and the machine to ask, which is another one too when `docker` here talks to it over SSH.
-priv struct Job { place: hound.remote.Place, host: Option<str>, port: str }
+pub struct Job { pub place: hound.remote.Place, pub host: Option<str>, pub port: str }
 
 /// Copies what `places` name into `folder`, leaving out what `window` rules out cheaply. `now` is the time.
-pub fn copy(places: [hound.remote.Place], folder: str, window: hound.stamp.Window, now: i64) -> hound.remote.Copies needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
-    let all = Copies { made: [], faults: [] }
-    let groups = grouped(places, mut all.faults)
+/// Gives up when `halt` is set.
+pub fn copy(places: [hound.remote.Place], folder: str, window: hound.stamp.Window, now: i64, halt: std.sync.Atomic<bool>) -> hound.remote.Copies needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let all = Copies { jobs: [], made: [], faults: [] }
+    all.jobs = homes(places)
+    let groups = by_machine(each(all.jobs, mut all.faults))
     let next = std.sync.Atomic.new<u64>(0)
     let done = std.tasks.run_workers(std.num.min(AT_ONCE, groups.len())) { _ =>
         let some: Vec<(u64, Copies)> = []
         loop {
             let i = next.fetch_add(1, .Relaxed)
-            if i >= groups.len() { break }
+            if i >= groups.len() || halt.load(.Relaxed) { break }
             let at = "$folder/$i"
-            some.push((i, if groups[i][0].host is .Some(_) { from_afar(groups[i], at, window, now) } else { from_here(groups[i][0].place, at, window) }))
+            some.push((i, if groups[i][0].host is .Some(_) { from_afar(groups[i], at, window, now, halt) } else { from_here(groups[i][0].place, at, window, halt) }))
         }
         some
     }
@@ -184,9 +192,7 @@ pub fn copy(places: [hound.remote.Place], folder: str, window: hound.stamp.Windo
     all
 }
 
-/// One group per connection: firewalls that count connections, as `ufw limit` does, block the sixth within
-/// half a minute.
-priv fn grouped(places: [hound.remote.Place], mut faults: Vec<hound.logs.Fault>) -> Vec<Vec<Job>> needs { std.sys.Process } {
+priv fn homes(places: [hound.remote.Place]) -> Vec<hound.remote.Job> needs { std.sys.Process } {
     let engine: Option<hound.remote.Place> = .None
     for p in places { if p.host.is_none() && engine.is_none() { engine = engine_host() } }
     let jobs: Vec<Job> = []
@@ -198,18 +204,34 @@ priv fn grouped(places: [hound.remote.Place], mut faults: Vec<hound.logs.Fault>)
             jobs.push(Job { place: p.clone(), host: .Some(h.clone()), port: p.port.clone() })
         } else if engine is .Some(e) {
             jobs.push(Job { place: p.clone(), host: e.host.clone(), port: e.port.clone() })
-        } else if p.what is .Containers {
-            let found = names(p, mut faults)
-            for name in move found {
-                let one = Place { host: .None, port: "", what: .Container { name } }
-                if has(known, one) { continue }
-                known.push(one.clone())
-                jobs.push(Job { place: one, host: .None, port: "" })
-            }
         } else {
             jobs.push(Job { place: p.clone(), host: .None, port: "" })
         }
     }
+    jobs
+}
+
+/// Has each container of this machine by its name.
+priv fn each(jobs: [hound.remote.Job], mut faults: Vec<hound.logs.Fault>) -> Vec<hound.remote.Job> needs { std.sys.Process } {
+    let out: Vec<hound.remote.Job> = []
+    let known: Vec<hound.remote.Place> = [j.place.clone() for j in jobs]
+    for j in jobs {
+        if j.host.is_some() || !(j.place.what is .Containers) {
+            out.push(j.clone())
+            continue
+        }
+        let found = names(j.place, mut faults)
+        for name in move found {
+            let one = Place { host: .None, port: "", what: .Container { name } }
+            if !has(known, one) { out.push(Job { place: one, host: .None, port: "" }) }
+        }
+    }
+    out
+}
+
+/// One group per connection: firewalls that count connections, as `ufw limit` does, block the sixth within
+/// half a minute.
+pub fn by_machine(move jobs: Vec<hound.remote.Job>) -> Vec<Vec<Job>> {
     let groups: Vec<Vec<Job>> = []
     for j in move jobs {
         let home: Option<u64> = .None
@@ -234,7 +256,7 @@ priv fn engine_host() -> Option<hound.remote.Place> needs { std.sys.Process } {
 
 /// Of all the containers of this machine.
 priv fn names(p: Place, mut faults: Vec<hound.logs.Fault>) -> Vec<str> needs { std.sys.Process } {
-    let .Some(o) = run([p.clone()], command("docker", ["ps", "--all", "--format", "{{.Names}}"], "", .Capture), "", mut faults) else { return [] }
+    let .Some(o) = run([p.clone()], command("docker", ["ps", "--all", "--format", "{{.Names}}"], "", .Capture), "", mut faults, std.sync.Atomic.new<bool>(false)) else { return [] }
     let found: Vec<str> = []
     for line in o.stdout.split("\n") {
         let name = line.trim()
@@ -245,19 +267,21 @@ priv fn names(p: Place, mut faults: Vec<hound.logs.Fault>) -> Vec<str> needs { s
 }
 
 /// A container of this machine, copied to the file `at`.
-priv fn from_here(p: Place, at: str, window: hound.stamp.Window) -> Copies needs { std.sys.Fs, std.sys.Process } {
-    let c = Copies { made: [], faults: [] }
+priv fn from_here(p: Place, at: str, window: hound.stamp.Window, halt: std.sync.Atomic<bool>) -> Copies needs { std.sys.Fs, std.sys.Process } {
+    let c = Copies { jobs: [], made: [], faults: [] }
     let .Container { name } = p.what else { return c }
     // Asked first, because afterwards its complaints would be among the lines of the log.
-    let .Some(o) = run([p.clone()], command("docker", ["logs", "--timestamps", "--tail", "1", name.clone()], "", .Capture), "", mut c.faults) else { return c }
+    let .Some(o) = run([p.clone()], command("docker", ["logs", "--timestamps", "--tail", "1", name.clone()], "", .Capture), "", mut c.faults, halt) else { return c }
     let args: Vec<str> = ["logs", "--timestamps"]
     for r in docker_range(window) { args.push(r.clone()) }
     args.push(name.clone())
-    let _ = run([p.clone()], std.sys.Command { stderr: .MergeStdout, ..command("docker", args, "", .File { path: at.clone() }) }, "", mut c.faults)
+    let _ = run([p.clone()], std.sys.Command { stderr: .MergeStdout, ..command("docker", args, "", .File { path: at.clone() }) }, "", mut c.faults, halt)
     if c.faults.is_empty() && missing(at, if o.stdout.is_empty() { o.stderr } else { o.stdout }, window) is .Some(why) { c.faults.push(fault(p, why)) }
-    if size(at) > 0 { c.made.push(Copy { path: at.clone(), label: p.label(), docker: true }) }
+    if size(at) > 0 { c.made.push(Copy { path: at.clone(), label: p.label(), docker: true, place: .Some(p.clone()), newest: stamp_of(if o.stdout.is_empty() { o.stderr } else { o.stdout }) }) }
     c
 }
+
+priv fn stamp_of(line: str) -> i64 { if hound.stamp.docker_stamp(line) is .Some(s) { s.ns } else { 0 } }
 
 /// How much of the end of a log to look at for its last line.
 priv const LAST: u64 = 65_536
@@ -289,13 +313,13 @@ priv fn missing(path: str, newest: str, window: hound.stamp.Window) -> Option<st
 }
 
 /// All that is wanted of one machine, over one connection. What it makes has names that start with `at`.
-priv fn from_afar(jobs: [Job], at: str, window: hound.stamp.Window, now: i64) -> Copies needs { std.sys.Fs, std.sys.Process } {
-    let c = Copies { made: [], faults: [] }
+priv fn from_afar(jobs: [Job], at: str, window: hound.stamp.Window, now: i64, halt: std.sync.Atomic<bool>) -> Copies needs { std.sys.Fs, std.sys.Process } {
+    let c = Copies { jobs: [], made: [], faults: [] }
     let places = [j.place.clone() for j in jobs]
     // Logs cannot hold it, because it is made up now.
     let mark = "hound-part-${std.sys.Process.pid()}-$now"
     let stream = "$at.gz"
-    let whole = run(places, ssh(jobs[0], script(places, mark, window, now), .File { path: stream.clone() }), mark, mut c.faults).is_some()
+    let whole = run(places, ssh(jobs[0], script(places, mark, window, now), .File { path: stream.clone() }), mark, mut c.faults, halt).is_some()
     let parts: Vec<Part> = []
     let broken = split(stream, "\n$mark ", at, mut parts)
     if broken is .Some(why) && whole { c.faults.push(fault(places[0], why)) }
@@ -310,7 +334,7 @@ priv fn from_afar(jobs: [Job], at: str, window: hound.stamp.Window, now: i64) ->
             if !is_name(p.name) || has(named, one) { continue }
             named.push(one.clone())
             if whole && broken.is_none() { if missing(p.path, p.last, window) is .Some(why) { c.faults.push(fault(one, why)) } }
-            if size(p.path) > 0 { c.made.push(Copy { path: p.path.clone(), label: one.label(), docker: true }) }
+            if size(p.path) > 0 { c.made.push(Copy { path: p.path.clone(), label: one.label(), docker: true, newest: stamp_of(p.last), place: .Some(one) }) }
             continue
         }
         if size(p.path) == 0 { continue }
@@ -323,11 +347,11 @@ priv fn from_afar(jobs: [Job], at: str, window: hound.stamp.Window, now: i64) ->
         }
         let faults: Vec<hound.logs.Fault> = []
         // Named relative to the folder: GNU tar takes the `C:` of a full Windows path for a host.
-        let _ = run([place.clone()], command("tar", ["--ignore-zeros", "-xf", "../${leaf(p.path)}"], dir, .Null), "", mut faults)
+        let _ = run([place.clone()], command("tar", ["--ignore-zeros", "-xf", "../${leaf(p.path)}"], dir, .Null), "", mut faults, halt)
         // One fault is enough for a copy that broke off.
         if whole && broken.is_none() { for f in move faults { c.faults.push(f) } }
         drop(p.path)
-        c.made.push(Copy { path: dir, label: place.label(), docker: false })
+        c.made.push(Copy { path: dir, label: place.label(), docker: false, place: .Some(place.clone()) })
     }
     c
 }
@@ -389,13 +413,13 @@ pub fn split(stream: str, mark: str, at: str, mut parts: Vec<hound.remote.Part>,
     } catch { std.sys.IoError { kind, .. } => .Some("the copy cannot be unpacked: ${hound.logs.why_failed(kind)}") }
 }
 
-priv fn append(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+pub fn append(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
     let fd = std.sys.Fs.open(path, .Append)?
     defer std.sys.Fs.close_quiet(move fd)
     std.sys.Fs.write_all(fd, bytes)?
 }
 
-priv fn size(path: str) -> u64 needs { std.sys.Fs } {
+pub fn size(path: str) -> u64 needs { std.sys.Fs } {
     try { std.sys.Fs.stat(path)?.len } catch { std.sys.IoError { .. } => 0 }
 }
 
@@ -437,16 +461,17 @@ priv fn files_script(job: u64, path: str, minutes: Option<i64>) -> str {
 }
 
 /// As one word of a shell, whatever is in it.
-priv fn quoted(text: str) -> str { "'${text.replace("'", "'\\''")}'" }
+pub fn quoted(text: str) -> str { "'${text.replace("'", "'\\''")}'" }
 
-priv fn command(program: str, move args: Vec<str>, cwd: str, move out: std.sys.Stream) -> std.sys.Command {
+pub fn command(program: str, move args: Vec<str>, cwd: str, move out: std.sys.Stream) -> std.sys.Command {
     std.sys.Command { program: program.clone(), args, cwd: cwd.clone(), stdout: out, stderr: .Capture, timeout_ns: 0 }
 }
 
-/// `script` goes through the login shell of the user there, which need not be a POSIX one.
-priv fn ssh(to: Job, script: str, move out: std.sys.Stream) -> std.sys.Command {
+/// `script` goes through the login shell of the user there, which need not be a POSIX one. It has no input
+/// unless `talks`.
+pub fn ssh(to: hound.remote.Job, script: str, move out: std.sys.Stream, talks: bool = false) -> std.sys.Command {
     // Never asks for a password. Banners are left out by the log level.
-    let args: Vec<str> = ["-n", "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "-o", "ServerAliveInterval=15", "-o", "LogLevel=ERROR"]
+    let args: Vec<str> = [if talks { "-T" } else { "-n" }, "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "-o", "ServerAliveInterval=15", "-o", "LogLevel=ERROR"]
     if !to.port.is_empty() { args.push("-p"); args.push(to.port.clone()) }
     args.push("--")
     args.push(if to.host is .Some(h) { h.clone() } else { "" })
@@ -454,10 +479,27 @@ priv fn ssh(to: Job, script: str, move out: std.sys.Stream) -> std.sys.Command {
     command("ssh", args, "", out)
 }
 
+/// How often to look at `halt`.
+priv const LOOK_NS: u64 = 50_000_000
+
+/// Runs `cmd` to its end, or until `halt` is set.
+priv fn finish(cmd: std.sys.Command, halt: std.sync.Atomic<bool>) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    if !std.sys.allows_native_spawn() { return std.sys.Process.run_status(cmd)? }
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: cmd.stdout.clone(), stderr: cmd.stderr.clone(), ..std.sys.SpawnOptions.piped() })?
+    loop {
+        let ended = try { child.wait_within(LOOK_NS)?.is_some() } catch { std.sys.IoError { .. } => true }
+        if ended { return child.close()? }
+        if halt.load(.Relaxed) {
+            child.abort()
+            fail std.sys.IoError { kind: .TimedOut, path: cmd.program.clone() }
+        }
+    }
+}
+
 /// `.None` when it did not end well, which is then among `faults` with all that it complained of. A line
 /// `<mark> <i>` tells that the next ones are about `places[i]`.
-priv fn run(places: [hound.remote.Place], cmd: std.sys.Command, mark: str, mut faults: Vec<hound.logs.Fault>) -> Option<std.sys.Output> needs { std.sys.Process } {
-    let o = try { std.sys.Process.run_status(cmd)? } catch {
+priv fn run(places: [hound.remote.Place], cmd: std.sys.Command, mark: str, mut faults: Vec<hound.logs.Fault>, halt: std.sync.Atomic<bool>) -> Option<std.sys.Output> needs { std.sys.Process } {
+    let o = try { finish(cmd, halt)? } catch {
         std.sys.IoError { kind, .. } => {
             let why = if kind is .NotFound { "needs the program ${cmd.program}, which was not found" } else { "${cmd.program} cannot be run: ${hound.logs.why_failed(kind)}" }
             faults.push(fault(places[0], why))

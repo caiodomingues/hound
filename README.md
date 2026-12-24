@@ -49,6 +49,7 @@ hound track req_8f2a ./logs --follow            # then keep reading what is adde
 hound track req_8f2a ./logs --json              # one JSON object per line, times in UTC
 hound track req_8f2a docker:api docker:worker   # containers; docker: alone is all of them
 hound track req_8f2a ssh://web1/var/log ssh://web1/docker:api ./logs   # other machines, in one timeline
+hound track req_8f2a ssh://web1/docker: --follow   # live
 ```
 
 Exit status: 0 found, 1 nothing found, 2 an input could not be read or an argument is wrong.
@@ -118,7 +119,10 @@ logs copied in seconds; a whole `/var/log` of 324 MB took 12.
 - **What fails is said**, such as a file you may not read. The rest is still searched, and the exit status is 2.
 - **Docker may stop early:** it reads its file up to the first damaged record, such as a crash leaves behind, and reports
   no error. hound compares the end with the last line the container wrote and says when the log is incomplete.
-- `--follow` does not work with these yet.
+- **`--follow` works here too**, in one timeline with local files. hound asks each machine again every 2 seconds,
+  or less often where answering takes longer, so that it costs a server at most about 5% of one processor. New
+  files, rotation and containers that start later are picked up. A lost connection is tried again every 30
+  seconds and goes on where it was.
 
 A local file that is really called `docker:api` is `./docker:api`.
 
@@ -191,7 +195,9 @@ stops at the job and names what is `past --hops`. Add `--hops 7` to follow the p
   replaced meanwhile, hound says so and exits with 2. A hub let in by `--through` still keeps its text in memory.
 - An event shows at most 16 KiB of text.
 - Copies of remote logs need room in the temporary folder (`TMPDIR` or `TEMP`), up to twice their size while they are
-  unpacked. After Ctrl+C the copy stays there until the next run that reads `docker:` or `ssh://`.
+  unpacked. With `--follow` they grow until it ends. If hound is killed, the copy stays there until the next run
+  that reads `docker:` or `ssh://`.
+- With `--follow`, a container that writes more than 100,000 lines between two rounds loses some, which is said.
 - `req=17` and `request_id=17` are different keys.
 - Process ids are only unique on one machine, and get used again: `sshd=812` joins two machines' logs if both are
   given.

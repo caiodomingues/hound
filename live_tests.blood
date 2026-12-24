@@ -249,6 +249,27 @@ test "text past what is kept is forgotten without losing count" {
     }
 }
 
+test "copies are followed under their own names, and Docker's times are not part of the lines" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/tmp/d/sub")?
+        std.sys.write_text("/tmp/0", "2026-12-23T12:00:00.1Z start\n")?
+        std.sys.write_text("/tmp/d/sub/app.log", "2026-12-23 12:00:00 start\n")?
+        let q = hound.trail.Query { scent: hound.pivot.of_scent("req_8f2a")?, paths: [], hops: 2, through: [], zone: hound.stamp.Zone.parse("Z")?, window: hound.stamp.Window.all() }
+        q.copies = [hound.remote.Copy { path: "/tmp/0", label: "docker:api", docker: true }, hound.remote.Copy { path: "/tmp/d", label: "web1:", docker: false }]
+        let t = hound.trail.track(q)
+        let l = hound.live.Live.new(move q, move t)
+        add("/tmp/0", "2026-12-23T12:00:01.1Z Error: req_8f2a\n2026-12-23T12:00:01.2Z     at pay.js:1\n2026-12-23T12:00:02Z end\n")?
+        add("/tmp/d/sub/app.log", "2026-12-23 12:00:03 req_8f2a\n")?
+        add("/tmp/d/new.log", "2026-12-23 12:00:04 req_8f2a\n")?
+        let b = l.turn(true, NOW)
+        assert at(l, b) == "docker:api:2"
+        let text = hound.report.Writer.new(hound.stamp.Zone.parse("Z")?, .Text)
+        assert text.write_batch(l.files, l.state.steps, b)?
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("docker:api:2  Error: req_8f2a\n                  at pay.js:1\n")
+        assert at(l, l.turn(false, NOW)) == "web1:sub/app.log:2 web1:new.log:1"
+    }
+}
+
 test "what a turn brought, in both formats" {
     provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Stdio.Capture } {
         add("/logs/a.log", "2026-12-23 12:00:00 start\n")?
@@ -263,6 +284,6 @@ test "what a turn brought, in both formats" {
         let json = hound.report.Writer.new(z, .JsonLines)
         assert json.write_batch(l.files, l.state.steps, b)?
         assert std.sys.Stdio.Capture.stdout_text()?.starts_with("{\"type\":\"pivot\",\"pivot\":\"job=991\",\"from\":\"req_8f2a\",\"fate\":\"followed\",\"lines\":2}\n{\"type\":\"ignored\",\"key\":\"took\"}\n{\"type\":\"event\"")
-        assert provide { std.sys.Process.Test } { hound.run(["track", "req_8f2a", "/logs", "--follow", "--until", "1h"], NOW, "/tmp") } == 2
+        assert provide { std.sys.Process.Test, std.sys.Signals.Test } { hound.run(["track", "req_8f2a", "/logs", "--follow", "--until", "1h"], NOW, "/tmp") } == 2
     }
 }

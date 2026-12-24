@@ -197,11 +197,11 @@ priv fn Live.pull(mut l: Live, mut quiet: Vec<bool>, mut b: Batch, now: i64) -> 
     for i in 0..l.tails.len() {
         let news = try { l.tails[i].pull(l.keep, l.query.zone, now)? } catch {
             std.sys.IoError { kind, .. } => {
-                l.blame(mut b, hound.logs.Fault { path: l.tails[i].path.clone(), why: hound.logs.why_failed(kind), failed: true })
+                l.blame(mut b, hound.logs.Fault { path: l.tails[i].title.clone(), why: hound.logs.why_failed(kind), failed: true })
                 hound.tail.News.None
             },
             hound.source.Damaged { why } => {
-                l.blame(mut b, hound.logs.Fault { path: l.tails[i].path.clone(), why, failed: false })
+                l.blame(mut b, hound.logs.Fault { path: l.tails[i].title.clone(), why, failed: false })
                 hound.tail.News.None
             },
         }
@@ -220,7 +220,7 @@ priv fn Live.blame(mut l: Live, mut b: Batch, f: hound.logs.Fault) {
 
 /// Finds files that are new, and those that were renamed, by their identity.
 priv fn Live.look_around(mut l: Live, mut b: Batch) needs { std.sys.Fs } {
-    let logs = hound.logs.find(l.query.paths)
+    let logs = hound.logs.find(l.query.paths, hound.stamp.Window.all(), l.query.copies)
     // A rotated file is missing for a moment.
     for f in logs.faults { if !f.why.eq("not found") { l.blame(mut b, f) } }
     let taken: Vec<bool> = [false for _ in logs.files]
@@ -239,6 +239,8 @@ priv fn Live.look_around(mut l: Live, mut b: Batch) needs { std.sys.Fs } {
             l.tails[i].path = f.path.clone()
             l.files[l.tails[i].file].path = f.path.clone()
             l.files[l.tails[i].file].name = f.name.clone()
+            l.tails[i].title = f.title.clone()
+            l.files[l.tails[i].file].title = f.title.clone()
             if l.tails[i].state is .Gone { l.tails[i].state = .Awake }
         } else if !(l.tails[i].state is .Closed) && !(l.tails[i].state is .Gone) {
             // Rotation may take it out of the paths, but its last lines may still be unread.
@@ -246,6 +248,8 @@ priv fn Live.look_around(mut l: Live, mut b: Batch) needs { std.sys.Fs } {
                 l.files[l.tails[i].file].name = f.1.clone()
                 l.files[l.tails[i].file].path = f.0.clone()
                 l.tails[i].path = f.0.clone()
+                l.tails[i].title = f.0.clone()
+                l.files[l.tails[i].file].title = f.0.clone()
             } else {
                 l.tails[i].state = .Gone
             }
@@ -258,7 +262,7 @@ priv fn Live.look_around(mut l: Live, mut b: Batch) needs { std.sys.Fs } {
         for t in l.tails {
             if !is_copy(f.path, t.path) { continue }
             new.state = .Closed
-            l.blame(mut b, hound.logs.Fault { path: f.path.clone(), why: "not followed: by its name a copy of ${t.path}", failed: false })
+            l.blame(mut b, hound.logs.Fault { path: f.title.clone(), why: "not followed: by its name a copy of ${t.title}", failed: false })
             break
         }
         l.tails.push(new)
@@ -481,22 +485,40 @@ priv fn Live.follow(mut l: Live, move leads: Vec<hound.trail.Lead>, ends: [u64],
     l.show(sights, mut b)
 }
 
-/// Reports what is added to the files until nobody reads the output any more.
-pub fn follow(mut l: hound.live.Live, mut out: hound.report.Writer) needs { std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+/// Why following ended.
+@derive(Copy, Eq)
+pub enum End {
+    /// Nobody reads the output any more.
+    Unread
+    Told
+    /// No file is left, and none can come.
+    Nothing
+}
+
+/// Reports what is added to the files, and to those that `feed` copies, until `stop` is told to end it.
+pub fn follow(mut l: hound.live.Live, mut out: hound.report.Writer, mut feed: hound.feed.Feed, stop: Option<std.sys.SignalWatcher>) -> hound.live.End needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio } fails { std.sys.IoError } {
     let walked = std.sys.Clock.now()
     let walk_gap = WALK_NS
     loop {
         let start = std.sys.Clock.now()
-        let walk = start - walked >= walk_gap
+        let news = feed.pump(std.sys.Clock.wall().ns)
+        for n in news.notes { std.sys.Stdio.eprintln("hound: $n") }
+        for f in news.faults { std.sys.Stdio.eprintln("hound: ${f.path}: ${f.why}") }
+        for c in move news.copies { l.query.copies.push(c) }
+        if feed.is_dead() && l.query.paths.is_empty() && l.width() == 0 { return .Nothing }
+        let walk = news.fresh || start - walked >= walk_gap
         let b = l.turn(walk, std.sys.Clock.wall().ns)
         for f in b.faults { std.sys.Stdio.eprintln("hound: ${f.path}: ${f.why}") }
-        if !out.write_batch(l.files, l.state.steps, b)? { return }
+        if !out.write_batch(l.files, l.state.steps, b)? { return .Unread }
         let took = std.sys.Clock.now() - start
         // Looking must stay a small part of the time, however many files there are.
         if walk {
             walked = start
             walk_gap = std.num.max(WALK_NS, took * 20)
         }
-        if !b.backlog { std.sys.Clock.sleep(std.time.Duration { ns: std.num.max(TURN_NS, took * 4).to_i64() }) }
+        let rest = if b.backlog { 0 } else { std.num.max(TURN_NS, took * 4) }
+        if stop is .Some(w) {
+            if std.sys.Signals.wait(w, .Some(rest))?.is_some() { return .Told }
+        } else if rest > 0 { std.sys.Clock.sleep(std.time.Duration { ns: rest.to_i64() }) }
     }
 }

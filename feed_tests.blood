@@ -1,0 +1,245 @@
+namespace hound.feed_tests
+
+/// 2026-12-23T12:05:00Z
+const NOW: i64 = 1_798_027_500_000_000_000
+
+const MARK: str = "part-7"
+
+/// A machine as hound sees it: what containers wrote, with the time of each line, and files by inode.
+struct Host {
+    logs: Map<str, Vec<(i64, str)>>
+    files: Map<u64, str>
+    names: Map<str, u64>
+    /// What it was told to hold, by inode.
+    held: Map<u64, u64>
+}
+
+fn Host.new() -> Host { Host { logs: Map.new(), files: Map.new(), names: Map.new(), held: Map.new() } }
+
+fn stamp(ns: i64) -> str { "2026-12-23T12:${two(ns / 60_000_000_000 % 60)}:${two(ns / 1_000_000_000 % 60)}.${two(ns / 10_000_000 % 100)}Z" }
+
+fn two(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// Counts from 2026-12-23T12:00:00Z.
+const NOON: i64 = 1_798_027_200_000_000_000
+
+fn n(text: str) -> u64 { hound.remote.number(text) }
+
+/// Does what the script does.
+fn Host.answer(mut h: Host, asked: Vec<str>) -> str {
+    let out = "a greeting\n"
+    for q in asked {
+        let w: Vec<str> = [x.clone() for x in q.split(" ")]
+        match w[0] {
+            "n" => {
+                out.push("\n$MARK n ${w[1]}\n")
+                for name in h.logs.keys() { out.push("$name\n") }
+            },
+            "d" => {
+                out.push("\n$MARK d ${w[1]}\n")
+                if h.logs.lookup(w[4]) is .Some(lines) {
+                    let dot = std.bytes.find_byte(w[3], 0, w[3].len(), '.')
+                    let since = if dot == w[3].len() { 0i64 } else { n(w[3][0..dot].clone()).to_i64() * 1_000_000_000 + n(w[3][dot + 1..w[3].len()].clone()).to_i64() }
+                    let first = lines.len() - std.num.min(lines.len(), n(w[2]))
+                    for i in first..lines.len() { if NOON + lines[i].0 >= since { out.push("${stamp(lines[i].0)} ${lines[i].1}\n") } }
+                    out.push("\n$MARK x ${w[1]} 0\n")
+                } else { out.push("Error response from daemon: No such container: ${w[4]}\n\n$MARK x ${w[1]} 1\n") }
+            },
+            "s" => h.held.insert(n(w[2]), n(w[3])),
+            "l" => {
+                out.push("\n$MARK l ${w[1]}\n")
+                for name in h.names.keys() {
+                    let inode = if h.names.lookup(name) is .Some(i) { i } else { 0 }
+                    let len = if h.files.lookup(inode) is .Some(t) { t.len() } else { 0 }
+                    out.push("  $inode -rw-r-----  1 104   4   $len Dec 24 17:09 ./$name\n")
+                }
+            },
+            "f" => {
+                for name in h.names.keys() {
+                    let inode = if h.names.lookup(name) is .Some(i) { i } else { 0 }
+                    let text = if h.files.lookup(inode) is .Some(t) { t.clone() } else { "" }
+                    let from = if h.held.lookup(inode) is .Some(s) { s } else { 0 }
+                    if from == text.len() { continue }
+                    if from > text.len() { from = 0 }
+                    out.push("\n$MARK f ${w[1]} $inode $from ${text.len()} ./$name\n${text[from..text.len()]}")
+                }
+            },
+            _ => out.push("\n$MARK .\n"),
+        }
+    }
+    out
+}
+
+fn Host.write(mut h: Host, name: str, at: i64, text: str) {
+    let lines: Vec<(i64, str)> = if h.logs.lookup(name) is .Some(l) { l.clone() } else { [] }
+    lines.push((at, text.clone()))
+    h.logs.insert(name.clone(), lines)
+}
+
+fn Host.add(mut h: Host, inode: u64, text: str) {
+    let old = if h.files.lookup(inode) is .Some(t) { t.clone() } else { "" }
+    h.files.insert(inode, "$old$text")
+}
+
+fn jobs(texts: [str]) -> Vec<hound.remote.Job> fails { hound.remote.BadPlace } {
+    let out: Vec<hound.remote.Job> = []
+    for t in texts { if hound.remote.parse(t)? is .Some(p) { out.push(hound.remote.Job { host: p.host.clone(), port: "", place: p }) } }
+    out
+}
+
+fn machine(texts: [str], copied: [hound.remote.Copy], mut news: hound.feed.News) -> hound.feed.Machine needs { std.sys.Fs } fails { hound.remote.BadPlace, std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/t")?
+    hound.feed.Machine.new(jobs(texts)?, copied, "/t/new", MARK, hound.stamp.Window.all(), NOW, mut news)
+}
+
+fn round(mut m: hound.feed.Machine, mut h: Host, names: bool = true) -> hound.feed.News needs { std.sys.Fs } {
+    let news = hound.feed.News.none()
+    let d = h.answer(m.ask(names, NOW))
+    assert m.is_whole(d) && !m.is_whole(d[0..d.len() - 1])
+    m.take(d, NOW, mut news)
+    news
+}
+
+fn text(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } { std.sys.Fs.read_text(path)? }
+
+fn place(t: str) -> Option<hound.remote.Place> fails { hound.remote.BadPlace } { hound.remote.parse(t)? }
+
+test "a container goes on where its copy ended, and nothing is repeated" {
+    provide { std.sys.MemFs } {
+        let h = Host.new()
+        // The two outputs of a container may be out of order, and lines may share a time.
+        for l in [(1_000_000_000i64, "one"), (3_000_000_000, "three"), (2_900_000_000, "two"), (3_000_000_000, "three")] { h.write("api", l.0, l.1) }
+        std.sys.Fs.make_dir_all("/t")?
+        let copy = ""
+        for l in [(1_000_000_000i64, "one"), (3_000_000_000, "three"), (2_900_000_000, "two")] { copy.push("${stamp(l.0)} ${l.1}\n") }
+        std.sys.write_text("/t/0", copy)?
+        let news = hound.feed.News.none()
+        let m = machine(["ssh://web1/docker:api"], [hound.remote.Copy { path: "/t/0", label: "web1:docker:api", docker: true, place: place("ssh://web1/docker:api")? }], mut news)?
+        assert m.ask(false, NOW)[0] == "d 0 1000 1798027202.000000000 api"
+        for _ in 0..2 { let _ = round(mut m, mut h) }
+        assert text("/t/0")? == "$copy${stamp(3_000_000_000)} three\n"
+        h.write("api", 2_950_000_000, "late")
+        h.write("api", 4_000_000_000, "four")
+        let n = round(mut m, mut h)
+        assert !n.fresh && n.copies.is_empty() && text("/t/0")?.ends_with("late\n${stamp(4_000_000_000)} four\n")
+    }
+}
+
+test "containers that start later are found, and get a copy with their first line" {
+    provide { std.sys.MemFs } {
+        let h = Host.new()
+        h.write("api", 1_000_000_000, "one")
+        let news = hound.feed.News.none()
+        let m = machine(["ssh://web1/docker:", "ssh://web1/docker:gone"], [], mut news)?
+        let first = round(mut m, mut h)
+        assert first.soon && first.faults.len() == 1 && first.faults[0].path == "ssh://web1/docker:gone" && first.faults[0].why.starts_with("Error response")
+        let second = round(mut m, mut h, false)
+        assert second.fresh && second.copies.len() == 1 && second.copies[0].label == "web1:docker:api"
+        assert text(second.copies[0].path)? == "${stamp(1_000_000_000)} one\n"
+        // What it wrote while it was stopping still comes.
+        h.write("api", 2_000_000_000, "bye")
+        let lines = h.logs.remove("api")
+        h.write("web", 1_000_000_000, "hello")
+        let names = h.answer(["n 0", "."])
+        m.take(names, NOW, mut news)
+        if lines is .Some(l) { h.logs.insert("api", l) }
+        let _ = round(mut m, mut h, false)
+        assert text(second.copies[0].path)?.ends_with("bye\n")
+        for q in m.ask(false, NOW) { assert !q.ends_with(" api") }
+    }
+}
+
+test "after a copy that Docker ended early, only what is new is shown" {
+    provide { std.sys.MemFs } {
+        let h = Host.new()
+        for i in 0..5i64 { h.write("api", i * 10_000_000_000, "line $i") }
+        std.sys.Fs.make_dir_all("/t")?
+        std.sys.write_text("/t/0", "${stamp(0)} line 0\n")?
+        let news = hound.feed.News.none()
+        let m = machine(["ssh://web1/docker:api"], [hound.remote.Copy { path: "/t/0", label: "", docker: true, place: place("ssh://web1/docker:api")?, newest: NOON + 30_000_000_000 }], mut news)?
+        let _ = round(mut m, mut h)
+        assert text("/t/0")? == "${stamp(0)} line 0\n${stamp(40_000_000_000)} line 4\n"
+    }
+}
+
+test "a burst longer than a round asks for is fetched whole" {
+    provide { std.sys.MemFs } {
+        let h = Host.new()
+        h.write("api", 1_000_000_000, "one")
+        let news = hound.feed.News.none()
+        let m = machine(["ssh://web1/docker:api"], [], mut news)?
+        let path = round(mut m, mut h).copies[0].path.clone()
+        for i in 0..2500i64 { h.write("api", 5_000_000_000 + i * 10_000_000, "$i") }
+        let n = round(mut m, mut h)
+        assert n.soon && n.faults.is_empty()
+        assert round(mut m, mut h).faults.is_empty()
+        assert std.bytes.count_byte(text(path)?, '\n') == 2501
+        assert m.ask(false, NOW)[0].starts_with("d 0 1000 ")
+    }
+}
+
+test "files that are rotated, emptied or new keep their lines and their names" {
+    provide { std.sys.MemFs } {
+        let h = Host.new()
+        h.names.insert("app.log", 5)
+        h.add(5, "one\n")
+        std.sys.Fs.make_dir_all("/t/d")?
+        std.sys.write_text("/t/d/app.log", "one\n")?
+        let news = hound.feed.News.none()
+        let m = machine(["ssh://web1/srv"], [hound.remote.Copy { path: "/t/d", label: "web1:", docker: false, place: place("ssh://web1/srv")? }], mut news)?
+        assert round(mut m, mut h).soon
+        h.add(5, "two, not ended")
+        assert !round(mut m, mut h).fresh && text("/t/d/app.log")? == "one\ntwo, not ended"
+        h.add(5, "\nthree\n")
+        h.names.insert("app.log.1", 5)
+        h.names.insert("app.log", 6)
+        h.names.insert("sub/x y.log", 7)
+        h.add(6, "four\n")
+        h.add(7, "five\n")
+        assert round(mut m, mut h).fresh
+        assert text("/t/d/app.log.1")? == "one\ntwo, not ended\nthree\n" && text("/t/d/app.log")? == "four\n" && text("/t/d/sub/x y.log")? == "five\n"
+        h.files.insert(6, "5\n")
+        assert round(mut m, mut h).fresh && text("/t/d/app.log")? == "5\n"
+        assert !round(mut m, mut h).fresh
+    }
+}
+
+test "nothing from another machine is written outside its copy" {
+    provide { std.sys.MemFs } {
+        let news = hound.feed.News.none()
+        let m = machine(["ssh://web1/srv"], [], mut news)?
+        for name in ["../x", "a/../../x", "/x", "a//x", "C:x", "..\\x"] {
+            let d = "\n$MARK f 0 9 0 1 ./$name\nx\n$MARK .\n"
+            m.take(d, NOW, mut news)
+        }
+        assert std.sys.Fs.list("/t/new-0.d")?.is_empty() && std.sys.Fs.list("/t")?.len() == 1 && news.faults.is_empty()
+    }
+}
+
+/// Whatever is written, and whichever rounds get lost with their connection.
+test "a followed container ends up the same as the original" (seed: u64) {
+    let random = std.tape.fresh(seed)
+    provide { std.sys.MemFs } {
+        let h = Host.new()
+        let news = hound.feed.News.none()
+        let m = machine(["ssh://web1/docker:api"], [], mut news)?
+        let at: i64 = 1_000_000_000
+        let want = ""
+        for i in 0..12 {
+            for k in 0..random.pick(6) {
+                at += random.pick(3).to_i64() * 400_000_000
+                let own = at - random.pick(2).to_i64() * 50_000_000
+                h.write("api", own, "$i.$k")
+                want.push("${stamp(own)} $i.$k\n")
+            }
+            let asked = m.ask(false, NOW)
+            if random.pick(4) > 0 {
+                let d = h.answer(asked)
+                m.take(d, NOW, mut news)
+            }
+        }
+        let _ = round(mut m, mut h)
+        assert (if std.sys.Fs.exists("/t/new-c0")? { text("/t/new-c0")? } else { "" }) == want
+        assert news.faults.is_empty()
+    }
+}

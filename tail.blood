@@ -5,6 +5,9 @@ namespace hound.tail
 /// the owner of a log from rotating it.
 pub struct Tail {
     pub path: str
+    /// What messages call it.
+    pub title: str
+    priv docker: bool
     /// Index into the files of the trail.
     pub file: u64
     pub id: Option<std.sys.FileId>
@@ -62,7 +65,7 @@ priv const STEP: u64 = 4_194_304
 /// A file to read from its first byte.
 pub fn Tail.fresh(f: hound.logs.LogFile, file: u64) -> hound.tail.Tail {
     Tail {
-        path: f.path.clone(), file, id: f.id, state: .Awake, at: 0, text: std.bytes.Bytes.new(), above: 0, open: .None,
+        path: f.path.clone(), title: f.title.clone(), docker: f.docker, file, id: f.id, state: .Awake, at: 0, text: std.bytes.Bytes.new(), above: 0, open: .None,
         given: 0, lines: 0, last: .None, head: .None, head_at: .None, stub: 0, shown: Map.new(), written: f.written,
     }
 }
@@ -84,7 +87,7 @@ pub fn Tail.resumed(f: hound.logs.LogFile, file: u64, keep: u64, zone: hound.sta
     }
     if t.state is .Closed { return t }
     // A missing file is looked for again like any that moved.
-    try { wake(mut t, lines, keep, hound.stamp.Context { zone, written: f.written })? } catch {
+    try { wake(mut t, lines, keep, t.context(zone))? } catch {
         std.sys.IoError { .. } => { return t },
         hound.source.Damaged { .. } => { return t },
     }
@@ -156,7 +159,7 @@ pub fn Tail.pull(mut t: hound.tail.Tail, keep: u64, zone: hound.stamp.Zone, now:
     if st.len < t.at { restart(mut t) }
     if t.state is .Asleep {
         let lines = count_lines(fd, t.at)?
-        wake(mut t, lines, keep, hound.stamp.Context { zone, written: t.written })?
+        wake(mut t, lines, keep, t.context(zone))?
         if t.state is .Closed { return .None }
     }
     // Two bytes tell how it is stored.
@@ -220,7 +223,7 @@ priv fn count_lines(fd: std.os.Fd, len: u64) -> u64 needs { std.sys.Fs } fails {
     lines
 }
 
-pub fn Tail.context(t: hound.tail.Tail, zone: hound.stamp.Zone) -> hound.stamp.Context { hound.stamp.Context { zone, written: t.written } }
+pub fn Tail.context(t: hound.tail.Tail, zone: hound.stamp.Zone) -> hound.stamp.Context { hound.stamp.Context { zone, written: t.written, docker: t.docker } }
 
 /// End of the text that may be given out next, from `given` on. The last event is held until another one
 /// follows it, or until nothing was added for a while, which is what `quiet` says. A line is never given
