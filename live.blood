@@ -76,6 +76,11 @@ pub fn Live.new(move q: hound.trail.Query, move t: hound.trail.Trail) -> hound.l
         if f.event.line > tails[i].above { tails[i].shown.insert(f.event.line, f.via) }
     }
 
+    for n in t.notes {
+        let .Some(i) = by_file[n.file.to_u64()] else { continue }
+        if n.line > tails[i].above { tails[i].shown.insert(n.line, 0) }
+    }
+
     let st = hound.trail.State.new()
     let told: Set<str> = Set.new()
     for s in t.steps {

@@ -68,6 +68,9 @@ pub struct Trail {
     pub steps: Vec<hound.trail.Step>
     /// In (when, file, line) order, events without a time last.
     pub found: Vec<hound.trail.Found>
+    /// More events of the scent, in the same order, when it is on so many lines that their text is not kept. The
+    /// trail then ends at the scent.
+    pub notes: Vec<hound.logs.Note>
     /// Keys on followed events whose values are not identifiers.
     pub ignored: Vec<str>
     /// Identifiers written only as prose (`job 991`), never followed.
@@ -118,6 +121,8 @@ priv struct Ledger {
     lines: Vec<u64>
     /// In (file, line) order. A mark's `pivot` is an index into `lines`.
     events: Vec<hound.logs.Caught>
+    /// See `Trail.notes`.
+    notes: Vec<hound.logs.Note>
     faults: Vec<hound.logs.Fault>
     shelf: hound.logs.Shelf
 }
@@ -144,6 +149,8 @@ priv fn Answer.pivots(a: Answer, ledger: u64, marks: [hound.logs.Mark]) -> Vec<u
     [m.pivot for m in on]
 }
 
+pub fn Trail.is_empty(t: hound.trail.Trail) -> bool { t.found.is_empty() && t.notes.is_empty() }
+
 pub fn track(q: hound.trail.Query) -> hound.trail.Trail needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
     let logs = hound.logs.find(q.paths, q.window)
     let books: Vec<Ledger> = [open_ledger(logs.files, .Plain), open_ledger(logs.files, .Packed)]
@@ -163,7 +170,7 @@ pub fn track(q: hound.trail.Query) -> hound.trail.Trail needs { std.sys.Clock, s
 priv fn open_ledger(files: [hound.logs.LogFile], group: hound.logs.Group) -> Ledger {
     let used = false
     for f in files { if f.is_in(group) { used = true } }
-    Ledger { heights: [], group, used, index: Map.new(), lines: [], events: [], faults: [], shelf: hound.logs.Shelf.new() }
+    Ledger { heights: [], group, used, index: Map.new(), lines: [], events: [], notes: [], faults: [], shelf: hound.logs.Shelf.new() }
 }
 
 pub fn State.new() -> hound.trail.State { State { steps: [], seen: Set.new(), placed: [], ignored: [], mentions: [] } }
@@ -190,7 +197,10 @@ priv fn ask(mut book: Ledger, q: hound.trail.Query, files: [hound.logs.LogFile],
     let fresh = [p.clone() for p in pivots if !book.index.contains(p)]
     if fresh.is_empty() { return }
     let wanted = [hound.logs.Wanted { pivot: p.clone(), keep: if trusted(q, p) { std.u64.MAX } else { MAX_LINES } } for p in fresh]
-    let c = hound.logs.sweep(files, wanted, q.zone, q.window, hound.logs.CHUNK, hound.logs.PART, book.shelf, if keep && book.group is .Packed { hound.logs.KEEP } else { 0 }, book.group)
+    let scent: Option<u64> = .None
+    for i in 0..fresh.len() { if fresh[i].eq(q.scent) { scent = .Some(i) } }
+    let c = hound.logs.sweep(files, wanted, q.zone, q.window, hound.logs.CHUNK, hound.logs.PART, book.shelf, if keep && book.group is .Packed { hound.logs.KEEP } else { 0 }, book.group, scent)
+    if scent.is_some() { book.notes = std.mem.replace(mut c.notes, []) }
     // The first sweep is for the scent, which is never given up, so it reads every file to the end.
     if book.heights.is_empty() { book.heights = c.heights.clone() }
     if keep { book.shelf = std.mem.replace(mut c.shelf, hound.logs.Shelf.new()) }
@@ -263,7 +273,7 @@ priv fn answer(books: [Ledger], count: u64, pivots: [hound.pivot.Pivot]) -> Answ
 }
 
 priv fn finish(move st: State, move logs: hound.logs.Logs, move books: Vec<Ledger>) -> hound.trail.Trail {
-    let t = Trail { files: logs.files, steps: st.steps, found: Vec.with_capacity(st.placed.len()), ignored: st.ignored, mentioned: [], faults: logs.faults, old: logs.old }
+    let t = Trail { files: logs.files, steps: st.steps, found: Vec.with_capacity(st.placed.len()), ignored: st.ignored, mentioned: [], notes: [], faults: logs.faults, old: logs.old }
     for p in st.mentions {
         let label = p.show()
         if !st.seen.contains(p) && !t.mentioned.contains(label) { t.mentioned.push(label) }
@@ -273,6 +283,7 @@ priv fn finish(move st: State, move logs: hound.logs.Logs, move books: Vec<Ledge
     let faults: Vec<hound.logs.Fault> = []
     for book in move books {
         for f in book.faults { faults.push(f.clone()) }
+        if t.notes.is_empty() { t.notes = book.notes } else { for n in book.notes { t.notes.push(n) } }
         let next: u64 = 0
         for c in move book.events {
             while next < st.placed.len() && place(st.placed[next].file, st.placed[next].line, c.event.file, c.event.line) is .Less { next += 1 }
@@ -283,19 +294,22 @@ priv fn finish(move st: State, move logs: hound.logs.Logs, move books: Vec<Ledge
     faults.sort_by { a, b => std.bytes.cmp(a.path, b.path) }
     for f in faults { t.faults.push(f.clone()) }
     t.found.sort_by { a, b => order(a.event, b.event) }
+    t.notes.sort_by { a, b => in_order(a.when(), a.file.to_u64(), a.line, b.when(), b.file.to_u64(), b.line) }
     t
 }
 
 /// By time, events without one last.
-pub fn order(a: hound.logs.Event, b: hound.logs.Event) -> Ordering {
-    let timed = match (a.when, b.when) {
+pub fn order(a: hound.logs.Event, b: hound.logs.Event) -> Ordering { in_order(a.when, a.file, a.line, b.when, b.file, b.line) }
+
+priv fn in_order(when: Option<hound.stamp.Stamp>, file: u64, line: u64, other_when: Option<hound.stamp.Stamp>, other_file: u64, other_line: u64) -> Ordering {
+    let timed = match (when, other_when) {
         (.Some(x), .Some(y)) => x.ns.cmp(y.ns),
         (.Some(_), .None) => Ordering.Less,
         (.None, .Some(_)) => Ordering.Greater,
         (.None, .None) => Ordering.Equal,
     }
     if !(timed is .Equal) { return timed }
-    by_place(a, b)
+    place(file, line, other_file, other_line)
 }
 
 priv fn by_place(a: hound.logs.Event, b: hound.logs.Event) -> Ordering { place(a.file, a.line, b.file, b.line) }

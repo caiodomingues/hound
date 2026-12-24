@@ -19,12 +19,36 @@ pub fn Writer.new(zone: hound.stamp.Zone, format: hound.report.Format) -> hound.
     Writer { zone, format, layout: Layout { dated: false, width: 0, first: .None }, day: Day { number: std.i64.MIN, text: "" } }
 }
 
-/// Writes the whole report. False when nobody reads it any more.
-pub fn Writer.write(mut w: hound.report.Writer, t: hound.trail.Trail) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
+/// Writes the whole report. False when nobody reads it any more. `faults` gets what went wrong with reading the
+/// events that `t` has only notes of.
+pub fn Writer.write(mut w: hound.report.Writer, t: hound.trail.Trail, mut faults: Vec<hound.logs.Fault>) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     let out = std.bytes.Bytes.new()
-    if !w.write_events(mut out, t.files, t.steps, t.found)? { return false }
+    w.layout.fit(t.files, t.found, w.zone)
+    for n in t.notes { w.layout.fit_one(t.files, n.file.to_u64(), n.line, n.when(), w.zone) }
+    let tally = Tally { assumed: [], named: [false for _ in t.files], untimed: 0 }
+    let recall = hound.recall.Recall.new()
+    let notes = t.notes.view_of()
+    let next: u64 = 0
+    let from: u64 = 0
+    while from < notes.len() {
+        let to = from + hound.recall.batch(notes[from..notes.len()])
+        for e in move recall.read(t.files, notes[from..to], mut faults) {
+            while next < t.found.len() && hound.trail.order(t.found[next].event, e) is .Less {
+                tally.add(t.files, t.found[next].event)
+                if !w.write_event(mut out, t.files, t.steps, t.found[next])? { return false }
+                next += 1
+            }
+            tally.add(t.files, e)
+            if !w.write_event(mut out, t.files, t.steps, hound.trail.Found { event: e, via: 0 })? { return false }
+        }
+        from = to
+    }
+    for i in next..t.found.len() {
+        tally.add(t.files, t.found[i].event)
+        if !w.write_event(mut out, t.files, t.steps, t.found[i])? { return false }
+    }
     match w.format {
-        .Text => push_footer(mut out, t, w.zone),
+        .Text => push_footer(mut out, t, tally, w.zone),
         .JsonLines => push_footer_json(mut out, t),
     }
     std.sys.Stdio.write_out_or_broken_pipe(out)?
@@ -53,17 +77,37 @@ pub fn Writer.write_batch(mut w: hound.report.Writer, files: [hound.logs.LogFile
 /// Leaves the end of them in `out`.
 priv fn Writer.write_events(mut w: Writer, mut out: std.bytes.Bytes, files: [hound.logs.LogFile], steps: [hound.trail.Step], found: [hound.trail.Found]) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
     w.layout.fit(files, found, w.zone)
-    for f in found {
-        match w.format {
-            .Text => push_event(mut out, files, steps, f, w.zone, w.layout, mut w.day),
-            .JsonLines => push_event_json(mut out, files, steps, f),
-        }
-        if out.len() >= FLUSH {
-            if !std.sys.Stdio.write_out_or_broken_pipe(out)? { return false }
-            out.clear()
-        }
-    }
+    for f in found { if !w.write_event(mut out, files, steps, f)? { return false } }
     true
+}
+
+priv fn Writer.write_event(mut w: Writer, mut out: std.bytes.Bytes, files: [hound.logs.LogFile], steps: [hound.trail.Step], f: hound.trail.Found) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
+    match w.format {
+        .Text => push_event(mut out, files, steps, f, w.zone, w.layout, mut w.day),
+        .JsonLines => push_event_json(mut out, files, steps, f),
+    }
+    if out.len() < FLUSH { return true }
+    if !std.sys.Stdio.write_out_or_broken_pipe(out)? { return false }
+    out.clear()
+    true
+}
+
+/// What the footer says about the times of the events.
+priv struct Tally {
+    /// Names of the files with times that had no zone, and per file whether it is one.
+    assumed: Vec<str>
+    named: Vec<bool>
+    untimed: u64
+}
+
+priv fn Tally.add(mut t: Tally, files: [hound.logs.LogFile], e: hound.logs.Event) {
+    let .Some(s) = e.when else {
+        t.untimed += 1
+        return
+    }
+    if s.zoned || t.named[e.file] { return }
+    t.named[e.file] = true
+    if !t.assumed.contains(files[e.file].name) { t.assumed.push(files[e.file].name.clone()) }
 }
 
 /// `first` is the day of the first event that has a time.
@@ -75,12 +119,14 @@ priv struct Day { number: i64, text: str }
 
 /// Makes room for `found`; columns only ever get wider.
 priv fn Layout.fit(mut l: Layout, files: [hound.logs.LogFile], found: [hound.trail.Found], zone: hound.stamp.Zone) {
-    for f in found {
-        l.width = std.num.max(l.width, std.num.min(files[f.event.file].name.len() + 1 + digits(f.event.line), 40))
-        let .Some(s) = f.event.when else { continue }
-        let day = hound.stamp.day_number(s, zone)
-        if l.first is .Some(d) { if d != day { l.dated = true } } else { l.first = .Some(day) }
-    }
+    for f in found { l.fit_one(files, f.event.file, f.event.line, f.event.when, zone) }
+}
+
+priv fn Layout.fit_one(mut l: Layout, files: [hound.logs.LogFile], file: u64, line: u64, when: Option<hound.stamp.Stamp>, zone: hound.stamp.Zone) {
+    l.width = std.num.max(l.width, std.num.min(files[file].name.len() + 1 + digits(line), 40))
+    let .Some(s) = when else { return }
+    let day = hound.stamp.day_number(s, zone)
+    if l.first is .Some(d) { if d != day { l.dated = true } } else { l.first = .Some(day) }
 }
 
 priv fn digits(n: u64) -> u64 {
@@ -232,26 +278,16 @@ priv fn push_steps(mut out: std.bytes.Bytes, steps: [hound.trail.Step], which: [
     push_names(mut out, "too many:      ", full)
 }
 
-priv fn push_footer(mut out: std.bytes.Bytes, t: hound.trail.Trail, zone: hound.stamp.Zone) {
-    if t.found.len() == 0 { return }
-    let assumed: Vec<str> = []
-    let untimed: u64 = 0
-    for f in t.found {
-        if f.event.when is .Some(s) {
-            let name = t.files[f.event.file].name
-            if !s.zoned && !assumed.contains(name) { assumed.push(name.clone()) }
-        } else {
-            untimed += 1
-        }
-    }
+priv fn push_footer(mut out: std.bytes.Bytes, t: hound.trail.Trail, tally: Tally, zone: hound.stamp.Zone) {
+    if t.is_empty() { return }
     out.push_byte('\n')
     let all: Vec<u64> = [i for i in 0..t.steps.len()]
     push_steps(mut out, t.steps, all)
     push_names(mut out, "mentioned:     ", t.mentioned)
     push_names(mut out, "ignored keys:  ", t.ignored)
-    push_names(mut out, "read as ${zone.show()}: ", assumed)
+    push_names(mut out, "read as ${zone.show()}: ", tally.assumed)
     if t.old.len() > 0 { out.push_str("not opened:    ${t.old.len()} files last written before --since\n") }
-    if untimed > 0 { out.push_str("no time:       $untimed events, listed last\n") }
+    if tally.untimed > 0 { out.push_str("no time:       ${tally.untimed} events, listed last\n") }
 }
 
 priv fn push_key(mut out: std.bytes.Bytes, key: str) { out.push_str(",\"$key\":") }

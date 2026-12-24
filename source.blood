@@ -76,6 +76,9 @@ pub fn Source.skip_to(mut s: hound.source.Source, from: u64) {
     s.ended = s.at >= s.len
 }
 
+/// Where in the text the next byte handed over is, for a source not read yet.
+pub fn Source.start(s: hound.source.Source) -> u64 { if s.coding is .Plain { s.at } else { 0 } }
+
 /// True once every byte has been handed over.
 pub fn Source.is_done(s: hound.source.Source) -> bool { s.ended }
 

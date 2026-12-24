@@ -52,16 +52,21 @@ pub fn run(args: Vec<str>, now: i64) -> u8 needs { std.sys.Clock, std.sys.Fs, st
             if f.failed { failed = true }
         }
         let out = hound.report.Writer.new(z, if json { .JsonLines } else { .Text })
-        let is_read = out.write(t)?
+        let late: Vec<hound.logs.Fault> = []
+        let is_read = out.write(t, mut late)?
+        for f in late {
+            std.sys.Stdio.eprintln("hound: ${f.path}: ${f.why}")
+            failed = true
+        }
         if follow && is_read {
-            let some = t.found.len() > 0
+            let some = !t.is_empty()
             let l = hound.live.Live.new(move q, move t)
             std.sys.Stdio.eprintln("hound: following ${l.width()} files; Ctrl+C ends it")
             if some && !json { std.sys.Stdio.write_out("\n")? }
             hound.live.follow(mut l, mut out)?
             return 0
         }
-        if failed { 2 } else if t.found.len() > 0 { 0 } else { 1 }
+        if failed { 2 } else if !t.is_empty() { 0 } else { 1 }
     } catch {
         std.sys.IoError { .. } => { std.sys.Stdio.eprintln("hound: cannot write the report"); 2 },
         hound.stamp.BadZone { text } => { std.sys.Stdio.eprintln("hound: bad --zone '$text', want +HH:MM"); 2 },

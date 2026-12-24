@@ -1,0 +1,109 @@
+/// The text of events that were only noted, read again in the order they are printed.
+namespace hound.recall
+
+/// About how much text one batch may hold, and how many events.
+priv const BATCH: u64 = 16_777_216
+priv const BATCH_EVENTS: u64 = 65_536
+/// Text kept behind the last event read, for lines written a little out of order.
+priv const BEHIND: u64 = 1_048_576
+/// Files that can only be read from their start keep their place between batches, up to this many.
+priv const PLACES: u64 = 8
+
+pub struct Recall { priv places: Vec<hound.recall.Reader> }
+
+/// A place in the text of a file: `buf` starts at byte `base` of it.
+priv struct Reader { file: u64, source: hound.source.Source, buf: std.bytes.Bytes, base: u64 }
+
+pub fn Recall.new() -> hound.recall.Recall { Recall { places: [] } }
+
+/// How many of `notes`, from the first on, to ask for at once.
+pub fn batch(notes: [hound.logs.Note]) -> u64 {
+    let bytes: u64 = 0
+    for i in 0..notes.len() {
+        if i == BATCH_EVENTS || bytes >= BATCH { return i }
+        bytes += notes[i].kept()
+    }
+    notes.len()
+}
+
+/// The events of `notes`, in their order. One whose file no longer has it gets no text, all of it counted in
+/// `cut`, and a fault.
+pub fn Recall.read(mut r: hound.recall.Recall, files: [hound.logs.LogFile], notes: [hound.logs.Note], mut faults: Vec<hound.logs.Fault>) -> Vec<hound.logs.Event> needs { std.sys.Fs } {
+    let events = [n.event() for n in notes]
+    let order: Vec<u64> = [i for i in 0..notes.len()]
+    order.sort_by { a, b => if notes[a].file == notes[b].file { notes[a].at.cmp(notes[b].at) } else { notes[a].file.cmp(notes[b].file) } }
+    let next: u64 = 0
+    while next < order.len() {
+        let from = next
+        let file = notes[order[from]].file
+        while next < order.len() && notes[order[next]].file == file { next += 1 }
+        let f = files[file.to_u64()]
+        let why = try { if r.read_file(f, notes, order[from..next], mut events)? { "" } else { "changed while hound was reading it" } } catch {
+            std.sys.IoError { kind, .. } => hound.logs.why_failed(kind),
+        }
+        let fault = hound.logs.Fault { path: f.path.clone(), why, failed: true }
+        if !fault.why.is_empty() && !faults.contains(fault) { faults.push(fault) }
+    }
+    events
+}
+
+/// Fills in the events `which`, all of file `f` and in the order of their bytes. False when one was not there.
+priv fn Recall.read_file(mut r: Recall, f: hound.logs.LogFile, notes: [hound.logs.Note], which: [u64], mut events: Vec<hound.logs.Event>) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st = std.sys.Fs.stat(f.path)?
+    if st.file_id() != f.id || st.len < f.size() { return false }
+    let fd = std.sys.Fs.open(f.path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let first = notes[which[0]]
+    let found: Option<Reader> = .None
+    let others: Vec<Reader> = []
+    for p in move std.mem.replace(mut r.places, []) {
+        if p.file != first.file.to_u64() { others.push(p) } else if p.base <= first.at { found = .Some(p) }
+    }
+    r.places = others
+    let p = match move found {
+        .Some(p) => p,
+        .None => Reader { file: first.file.to_u64(), source: hound.source.Source.new(fd, f.size())?, buf: std.bytes.Bytes.new(), base: 0 },
+    }
+    let all = true
+    for i in which {
+        let n = notes[i]
+        p.reach(fd, n.at, n.at + n.kept())?
+        let have = p.base + p.buf.len()
+        if n.at + n.kept() <= have {
+            let d: [u8] = p.buf
+            let text = d[n.at - p.base..n.at - p.base + n.kept()]
+            if n.is_of(text) {
+                events[i].text.push_bytes(text)
+                events[i].cut = n.len.to_u64() - n.kept()
+                continue
+            }
+        }
+        all = false
+    }
+    if !p.source.is_plain() {
+        if r.places.len() < PLACES { r.places.push(p) } else { r.places[p.file % PLACES] = p }
+    }
+    all
+}
+
+/// Reads on until the text has the bytes `[from, to)`, or ends.
+priv fn Reader.reach(mut p: Reader, fd: std.os.Fd, from: u64, to: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if p.source.is_plain() && from > p.base + p.buf.len() + hound.logs.CHUNK {
+        p.source.skip_to(from)
+        p.buf.clear()
+        p.base = from
+    }
+    while p.base + p.buf.len() < to && !p.source.is_done() {
+        let done = std.num.min(from - p.base, p.buf.len())
+        // Moving the rest to the front each time would cost more than the reading.
+        if done > 2 * BEHIND {
+            p.buf.consume(done - BEHIND)
+            p.base += done - BEHIND
+        }
+        try { p.source.fill(fd, hound.logs.CHUNK, mut p.buf)? } catch {
+            // What came before the damage is good, and the first reading told of it.
+            hound.source.Damaged { .. } => { return },
+            e => { fail e },
+        }
+    }
+}

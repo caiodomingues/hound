@@ -16,6 +16,7 @@ identifiers to follow, and showing the user what was not followed.
 | `source` | how a file is stored: plain, gzip or UTF-16 |
 | `logs` | files, chunks, line numbers, and which lines form one event |
 | `trail` | hops and the hub rule |
+| `recall` | the text of events that were only noted, read again for printing |
 | `report` | text and JSON output |
 | `tail` | one growing file: rotation, line numbers and which events are complete |
 | `live` | the trail over files that grow |
@@ -80,6 +81,12 @@ pivot that they alone revealed. The guess never shows in the report: a pivot it 
 passes are likely. Up to 256 MB, and only whole files, with room set aside from the
 length in the gzip trailer. Plain files are not kept: copying them from the page cache again is cheaper than
 filling new memory once.
+
+**A flooding scent is noted, not kept.** The trail ends at a scent on more than 200 lines, so nothing but the
+report needs the text of its events. Each is kept as 40 bytes (time, place, length and a hash), sorted, and read
+again in batches of up to 16 MB, by file and offset within a batch. Packed and UTF-16 files can only be read from
+their start, so they keep their place between batches. The hash tells when a file was replaced in between. On 3.2
+million lines this took 150 MB in place of 1.4 GB (`.gz`: 197 MB in place of 1.6 GB), with the same output.
 
 **A window is a smaller log.** Lines outside `--since`/`--until` are not counted either, so the hub rule
 judges what the user asked about. Lines without a time stay in: nothing says they are outside.

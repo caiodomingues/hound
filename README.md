@@ -159,8 +159,9 @@ stops at the job and names what is `past --hops`. Add `--hops 7` to follow the p
   was seen until then.
 - `BLOOD_THREADS` caps the workers.
 - A copy that lost its modification date can give syslog lines the wrong year, or hide a file from `--since`.
-- A scent that is itself a hub keeps all its lines in memory to sort them: 3.2 million matching lines
-  (385 MiB) took 1.4 GB and 7 s.
+- A scent that is itself a hub takes about 40 bytes of memory per line, to sort them by time: 3.2 million lines
+  (326 MiB) took 150 to 250 MB and 3 to 6 s. Their text is read from the files a second time, and if a file was
+  replaced meanwhile, hound says so and exits with 2. A hub let in by `--through` still keeps its text in memory.
 - An event shows at most 16 KiB of text.
 - `req=17` and `request_id=17` are different keys.
 - Process ids are only unique on one machine, and get used again: `sshd=812` joins two machines' logs if both are

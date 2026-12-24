@@ -191,6 +191,68 @@ test "a scent that is a hub is shown whole and not hopped from" {
     }
 }
 
+/// One file of a scent on far more lines than are kept, and what the report must say of it. Now and then a line
+/// is written late, has a stack trace or goes past the limit of an event.
+fn crowd(name: str, seed: u64, mut rows: Vec<(str, str)>) -> str {
+    let text = ""
+    for i in 0..9000u64 {
+        if i % 7 == seed { text.push("2026-12-23T09:00:00Z something else\n") }
+        let s = i * 3 + seed - (if i % 50 == 49 { 130 } else { 0 })
+        let clock = "${two(s / 3600)}:${two(s / 60 % 60)}:${two(s % 60)}"
+        let word = if i % 11 == 0 { "caf\u{e9}" } else { "x" }
+        let body = "2026-12-23T${clock}Z user=ana@example.com n=$i $word"
+        let more = if i % 900 == 5 { "\n    at Main.run" } else { "" }
+        text.push("$body$more\r\n")
+        rows.push(("$clock $name ${two(i / 100)}${two(i % 100)}", "$body$more"))
+    }
+    text
+}
+
+fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+test "a scent on very many lines is printed whole and in order, from any kind of file" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Stdio.Capture } {
+        let rows: Vec<(str, str)> = []
+        put("/logs/a.log", crowd("a", 1, mut rows))?
+        std.sys.Fs.write("/logs/b.log.gz", gzip(crowd("b", 2, mut rows)))?
+        std.sys.Fs.write("/logs/c.log", utf16(crowd("c", 3, mut rows), true))?
+        rows.sort_by { x, y => std.bytes.cmp(x.0, y.0) }
+        let t = hound.trail.track(query("ana@example.com")?)
+        assert t.found.len() + t.notes.len() == 27_000
+        assert t.notes.len() > 9000
+        let faults: Vec<hound.logs.Fault> = []
+        let w = hound.report.Writer.new(hound.stamp.Zone.parse("Z")?, .JsonLines)
+        assert w.write(t, mut faults)?
+        assert faults.is_empty()
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        let pos: u64 = 0
+        for r in rows {
+            let line = out[pos..std.bytes.find_byte(out, pos, out.len(), '\n')]
+            assert std.json.Cursor.new(line).field("text")?.as_str()? == r.1
+            pos += line.len() + 1
+        }
+        assert out[pos..].starts_with("{\"type\":\"pivot\",\"pivot\":\"ana@example.com\",\"fate\":\"wide\",\"lines\":27000}")
+    }
+}
+
+test "text that changed before it was printed is not passed off as the event" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Stdio.Capture } {
+        let rows: Vec<(str, str)> = []
+        let text = crowd("a", 1, mut rows)
+        put("/logs/a.log", text)?
+        let t = hound.trail.track(query("ana@example.com")?)
+        let last = t.notes[t.notes.len() - 1].line
+        put("/logs/a.log", "${text[0..text.len() - 4]}y y\n")?
+        let faults: Vec<hound.logs.Fault> = []
+        let w = hound.report.Writer.new(hound.stamp.Zone.parse("Z")?, .Text)
+        assert w.write(t, mut faults)?
+        assert faults.len() == 1 && faults[0].failed && faults[0].why == "changed while hound was reading it"
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("more bytes]") && !out.contains("y y")
+        assert last > 9000
+    }
+}
+
 test "prose mentions are reported, not followed" {
     provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.MemFs } {
         put("/logs/a.log", "2026-12-23 12:00:00 req_8f2a created job 991\n2026-12-23 12:00:01 job=991 done\n")?
