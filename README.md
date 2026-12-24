@@ -29,7 +29,7 @@ The request led to an order, the order to a payment and a job, and the job's fai
 that never mentions the request. The logs in [`examples/shop`](examples/shop) are made up, so you can run
 this yourself.
 
-Written in [Blood](https://blood-lang.org) 0.0.19, which is pre-alpha. Runs on Windows and Linux x86-64
+Written in [Blood](https://blood-lang.org) 0.0.22, which is pre-alpha. Runs on Windows and Linux x86-64
 (a CPU with AVX2).
 
 ## Download
@@ -169,8 +169,9 @@ stops at the job and names what is `past --hops`. Add `--hops 7` to follow the p
 
 ## Build
 
-The compiler has no Windows release yet, so it runs in Linux or WSL and cross-compiles. It needs
-Blood 0.0.19 and Clang 16+ with `lld-link`, plus the MSVC and Windows SDK libraries named in `LIB`.
+The scripts run in Linux or WSL and cross-compile the Windows binary. They need Blood 0.0.22 and Clang 16+
+with `lld-link`, plus the MSVC and Windows SDK libraries named in `LIB`. Blood's own Windows compiler is
+experimental, and only `check` has been tried on hound.
 
 ```
 sh scripts/blood.sh test
