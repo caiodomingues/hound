@@ -22,6 +22,47 @@ fn answer(i: u64, job: str) -> (str, str) {
     ("\n$MARK $i api 2026-12-23T12:00:02Z\n${API}", "")
 }
 
+/// `docker logs` over records of which some are damaged: it finds the last ones by their number, prints up to the
+/// first damaged one, and ends well.
+layer Damaged(records: Vec<str>): std.sys.Process needs { std.sys.Fs } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let from: u64 = 0
+        let since = false
+        let out = ""
+        for i in 0..cmd.args.len() {
+            if cmd.args[i] == "--tail" { from = records.len() - std.num.min(records.len(), hound.remote.number(cmd.args[i + 1])) }
+            // Only ever asked for from 12:00:20 on.
+            if cmd.args[i] == "--since" { since = true }
+        }
+        for i in from..records.len() {
+            if cmd.args[0] != "logs" || records[i] == "damaged" { break }
+            if !since || records[i].cmp("2026-12-23T12:00:20") is .Greater { out.push("${records[i]}\n") }
+        }
+        if cmd.stdout is .File { path, .. } {
+            std.sys.write_text(path, out)?
+            out = ""
+        }
+        std.sys.Output { status: .Code { code: 0 }, stdout: out, stderr: "" }
+    }
+    fn self_path() -> str fails { std.sys.IoError } { "" }
+    fn pid() -> u32 { 42 }
+    fn kill(pid: u64, sig: i32) fails { std.os.Errno } {}
+    fn ignore_sigpipe() {}
+    fn exit(code: u8) {}
+}
+
+fn copied(records: Vec<str>, window: hound.stamp.Window) -> (str, Vec<str>) needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed, hound.remote.BadPlace } {
+    std.sys.Fs.make_dir_all("/tmp")?
+    provide { Damaged(records) } {
+        let places: Vec<hound.remote.Place> = []
+        if hound.remote.parse("docker:api")? is .Some(p) { places.push(p) }
+        let c = hound.remote.copy(places, "/tmp", window, NOW, std.sync.Atomic.new<bool>(false))
+        (if c.made.len() > 0 { std.sys.Fs.read_text(c.made[0].path)? } else { "" }, [f.why.clone() for f in c.faults])
+    }
+}
+
+fn record(i: u64) -> str { "2026-12-23T12:0${i / 60 % 10}:${i % 60 / 10}${i % 10}.000000000Z line $i" }
+
 /// Stands for `docker`, `ssh` and `tar`. Writes down what it was asked to run. `docker` talks to `engine`.
 layer Machines(engine: str): std.sys.Process needs { std.sys.Fs } {
     fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
@@ -56,7 +97,7 @@ layer Machines(engine: str): std.sys.Process needs { std.sys.Fs } {
         } else if line.contains("gone") {
             err = "Error response from daemon: No such container: gone\n"
             code = 1
-        } else if line.contains("--tail 1") {
+        } else if line.contains("--tail 1 ") {
             out.push_bytes(if line.contains("damaged") { "2026-12-24T00:00:00Z later\n" } else { "2026-12-23T12:00:02Z req_77bb\n" })
         } else if line.contains("--timestamps") {
             out.push_bytes(API)
@@ -185,7 +226,8 @@ test "a log that Docker does not give whole is told" {
             assert hound.run(["track", "req_8f2a", "docker:damaged", "ssh://web1/docker:damaged"], NOW, "/tmp") == 2
         }
         let err = std.sys.Stdio.Capture.stderr_text()?
-        for place in ["docker:damaged", "ssh://web1/docker:damaged", "ssh://web1/docker:empty"] { assert err.contains("hound: $place: incomplete: ") }
+        assert err.contains("hound: docker:damaged: a record of the log is damaged: ")
+        for place in ["ssh://web1/docker:damaged", "ssh://web1/docker:empty"] { assert err.contains("hound: $place: incomplete: ") }
         assert err.contains("stops on 2026-12-23, but the container wrote until 2026-12-24.") && err.contains("is empty, but")
     }
 }
@@ -202,6 +244,36 @@ test "a container named beside all of them is copied once, and missed if it is n
                 assert std.sys.Stdio.Capture.stderr_text()?.contains("${at}gone: Error response")
             }
         }
+    }
+}
+
+test "what follows a damaged record is copied too, and the gap is told" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.MemFs } {
+        let all: Vec<str> = [if i == 25 { "damaged" } else { record(i) } for i in 0..60u64]
+        let c = copied(all, hound.stamp.Window.all())?
+        let left: Vec<str> = [r.clone() for r in all if r != "damaged"]
+        assert c.0 == "${std.text.join(left, "\n")}\n"
+        assert c.1.len() == 1 && c.1[0] == "a record of the log is damaged: Docker gives nothing between 2026-12-23T12:00:24 and 2026-12-23T12:00:26"
+        let late = copied(all, hound.stamp.Window { from: NOW - 280_000_000_000, to: std.i64.MAX })?
+        assert late.0.starts_with(record(20)) && late.0.ends_with("${record(59)}\n") && late.1.len() == 1
+    }
+}
+
+/// However many are damaged, and wherever.
+test "what is not copied because of damaged records is told" (seed: u64) {
+    let random = std.tape.fresh(seed)
+    let n = 2 + random.pick(500)
+    let all: Vec<str> = [record(i) for i in 0..n]
+    for _ in 0..random.pick(4) {
+        let at = random.pick(n - 1)
+        for i in at..std.num.min(n - 1, at + 1 + random.pick(3)) { all[i] = "damaged" }
+    }
+    let left: Vec<str> = [r.clone() for r in all if r != "damaged"]
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.MemFs } {
+        let c = copied(all, hound.stamp.Window.all())?
+        let lines = std.bytes.count_byte(c.0, '\n')
+        assert c.0.ends_with("${left[left.len() - 1]}\n") && lines <= left.len()
+        assert lines == left.len() || c.1.len() > 0
     }
 }
 

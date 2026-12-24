@@ -140,6 +140,17 @@ on the other side reads the questions and ends with its input, so nothing is lef
   outputs of a container slightly out of order.
 - **Files are matched by inode**, so the copies are renamed as the originals are, and `tail` sees a rotation.
 
+**What follows a damaged record is found by counting.** `docker logs` stops at the first damaged record and ends
+well, but `--tail N` finds its place from the end of the file. If N reaches back over the damage, Docker prints
+only the M lines before it, so `--tail N-M` starts at the damage and a little less starts after it. hound grows N
+until it gets there, and does the same again for each later one.
+
+- **A sound log costs one more question,** its last line. The search begins only if the copy does not reach it.
+- **The gap is told by its times,** not as a failure: all that Docker can read was read.
+- **N counts from an end that moves.** In a log that is written while it is searched, a few lines next to the
+  damage may be left out. The times told include them.
+- **On another machine the search runs there,** in the same shell script, so that only the lines wanted are sent.
+
 ## Synthesis decision
 
 Two designs were sketched independently and scored by a separate reviewer: this one, and a one-pass

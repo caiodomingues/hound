@@ -276,6 +276,8 @@ priv fn from_here(p: Place, at: str, window: hound.stamp.Window, halt: std.sync.
     for r in docker_range(window) { args.push(r.clone()) }
     args.push(name.clone())
     let _ = run([p.clone()], std.sys.Command { stderr: .MergeStdout, ..command("docker", args, "", .File { path: at.clone() }) }, "", mut c.faults, halt)
+    if c.faults.is_empty() { recover(p, at, if o.stdout.is_empty() { o.stderr } else { o.stdout }, window, halt, mut c.faults) }
+    drop("$at.more")
     if c.faults.is_empty() && missing(at, if o.stdout.is_empty() { o.stderr } else { o.stdout }, window) is .Some(why) { c.faults.push(fault(p, why)) }
     if size(at) > 0 { c.made.push(Copy { path: at.clone(), label: p.label(), docker: true, place: .Some(p.clone()), newest: stamp_of(if o.stdout.is_empty() { o.stderr } else { o.stdout }) }) }
     c
@@ -286,8 +288,154 @@ priv fn stamp_of(line: str) -> i64 { if hound.stamp.docker_stamp(line) is .Some(
 /// How much of the end of a log to look at for its last line.
 priv const LAST: u64 = 65_536
 
+/// The lines of a copy with a time: how many, the first and last times, and where the first line after some
+/// time starts.
+@derive(Copy)
+priv struct Seen { lines: u64, first: i64, last: i64, fresh: Option<u64> }
+
+priv fn seen(path: str, after: i64) -> Seen needs { std.sys.Fs } fails { std.sys.IoError } {
+    let s = Seen { lines: 0, first: 0, last: 0, fresh: .None }
+    if size(path) == 0 { return s }
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let len = std.sys.Fs.size(fd)?
+    let buf = std.bytes.Bytes.new()
+    let at: u64 = 0
+    let read: u64 = 0
+    while read < len {
+        let step = std.num.min(STEP, len - read)
+        let _ = std.sys.Fs.read_at(fd, read, step, mut buf)?
+        read += step
+        let d: [u8] = buf
+        let pos: u64 = 0
+        while pos < d.len() {
+            let end = hound.logs.line_end(d, pos)
+            if end == d.len() && read < len { break }
+            if hound.stamp.docker_stamp(d[pos..end]) is .Some(t) {
+                if s.lines == 0 { s.first = t.ns }
+                s.lines += 1
+                s.last = t.ns
+                if t.ns > after && s.fresh.is_none() { s.fresh = .Some(at + pos) }
+            }
+            pos = std.num.min(end + 1, d.len())
+        }
+        at += pos
+        buf.consume(pos)
+    }
+    s
+}
+
+/// Adds to the copy `path` the lines of `more` that are later than its last one. Returns the times between which
+/// lines may be missing, if the two do not meet. `first` is where `more` starts, before any cut to `window`.
+priv fn join(path: str, more: str, first: i64, window: hound.stamp.Window) -> Option<(i64, i64)> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let had = seen(path, 0)?
+    if had.last > window.to { return .None }
+    if seen(more, had.last)?.fresh is .Some(from) {
+        let len = size(more)
+        let fd = std.sys.Fs.open(more, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let at = from
+        while at < len {
+            let piece = std.bytes.Bytes.new()
+            let step = std.num.min(STEP, len - at)
+            let _ = std.sys.Fs.read_at(fd, at, step, mut piece)?
+            append(path, piece)?
+            at += step
+        }
+    }
+    if first <= window.from || first <= had.last { return .None }
+    .Some((if had.lines > 0 { had.last } else { std.num.max(0, window.from) }, first))
+}
+
+/// Not a failure: all that Docker can read was read.
+priv fn gap(p: Place, times: (i64, i64)) -> hound.logs.Fault {
+    let from = if times.0 > 0 { "between ${moment(times.0)} and" } else { "before" }
+    hound.logs.Fault { path: p.show(), why: "a record of the log is damaged: Docker gives nothing $from ${moment(times.1)}", failed: false }
+}
+
+/// Lines from the end to try first when looking for a damaged record, and by how much to go on.
+priv const FEW: u64 = 1_000
+priv const GROW: u64 = 4
+/// How many damaged records in a row to go past one by one.
+priv const NEXT: u64 = 4
+/// Most tries.
+priv const TRIES: u64 = 60
+
 /// Docker reads its files up to the first damaged record, such as a crash leaves behind, and ends as if that
-/// was all. `newest` is the last line, which it finds from the end of the file. Says so if `path` lacks it.
+/// was all. But it finds the last N lines from the end. When these reach back over the damage, it still prints
+/// only the M lines before that, so N - M lines from the end is just after it. This adds each stretch
+/// after a damaged record to the copy `at`, oldest first. The script for other machines does the same. `newest` is the last line.
+priv fn recover(p: Place, at: str, newest: str, window: hound.stamp.Window, halt: std.sync.Atomic<bool>, mut faults: Vec<hound.logs.Fault>) needs { std.sys.Fs, std.sys.Process } {
+    let .Container { name } = p.what else { return }
+    let last = stamp_of(newest)
+    if last == 0 || last < window.from { return }
+    let more = "$at.more"
+    try {
+        let got = seen(at, 0)?.last
+        if got >= last { return }
+        if last > window.to {
+            let args: Vec<str> = ["logs", "--timestamps"]
+            if got > 0 { args.push("--since"); args.push("${got / 1_000_000_000}") } else { for r in docker_range(hound.stamp.Window { from: window.from, to: 0 }) { args.push(r.clone()) } }
+            args.push(name.clone())
+            if fetch(p, args, more, halt, mut faults) { if seen(more, got)?.fresh.is_some() { return } }
+        }
+        // A line at the very start of the window is after this.
+        let start = std.num.max(got, std.num.max(window.from, 1) - 1)
+        let n = FEW
+        // Between the most lines known to begin after `start`, and the fewest known not to, 0 for not yet known.
+        let low: u64 = 1
+        let high: u64 = 0
+        // One more than `n` is known not to begin after `start`.
+        let most = false
+        let empty: u64 = 0
+        let before: i64 = -1
+        for _ in 0..TRIES {
+            if !fetch(p, ["logs", "--timestamps", "--tail", "$n", name.clone()], more, halt, mut faults) { return }
+            let s = seen(more, 0)?
+            // As before: `n` is more than the log has.
+            let same = s.first == before
+            before = s.first
+            if s.lines > 0 && s.last > start {
+                if s.first > start && !most && n + 1 != high && (high > 0 || !same) {
+                    low = n
+                    n = if high == 0 { n * GROW } else { (low + high) / 2 }
+                    continue
+                }
+                if join(at, more, s.first, window)? is .Some(g) { faults.push(gap(p, g)) }
+                if s.last >= last || s.last > window.to { return }
+                start = s.last
+                low = 1
+                high = n
+                n -= std.num.min(n, s.lines)
+                most = true
+                empty = 0
+            } else if high == 0 && s.lines == 0 && !same { n *= GROW } else {
+                high = n
+                most = true
+                if s.lines > 0 && !same {
+                    n -= std.num.min(n, s.lines)
+                    empty = 0
+                } else if s.lines == 0 && empty < NEXT {
+                    n -= 1
+                    empty += 1
+                } else {
+                    n = (low + high) / 2
+                    most = false
+                }
+            }
+            n = std.num.max(n, low)
+        }
+        if last > window.to { faults.push(fault(p, "incomplete: a record of the log is damaged, and what follows it was not found")) }
+    } catch { std.sys.IoError { kind, .. } => { faults.push(fault(p, hound.logs.why_failed(kind))) } }
+}
+
+/// Runs `docker` with its output in the file `to`.
+priv fn fetch(p: Place, move args: Vec<str>, to: str, halt: std.sync.Atomic<bool>, mut faults: Vec<hound.logs.Fault>) -> bool needs { std.sys.Fs, std.sys.Process } {
+    drop(to)
+    run([p.clone()], std.sys.Command { stderr: .MergeStdout, ..command("docker", args, "", .File { path: to.clone() }) }, "", mut faults, halt).is_some()
+}
+
+/// Says so if the copy `path` still lacks the last line, `newest`.
 priv fn missing(path: str, newest: str, window: hound.stamp.Window) -> Option<str> needs { std.sys.Fs } {
     let .Some(wrote) = hound.stamp.docker_stamp(newest) else { return .None }
     if wrote.ns < window.from || wrote.ns > window.to { return .None }
@@ -324,9 +472,21 @@ priv fn from_afar(jobs: [Job], at: str, window: hound.stamp.Window, now: i64, ha
     let broken = split(stream, "\n$mark ", at, mut parts)
     if broken is .Some(why) && whole { c.faults.push(fault(places[0], why)) }
     drop(stream)
+    for k in 0..parts.len() {
+        if !is_rest(parts[k]) || parts[k].job >= places.len() { continue }
+        for i in 0..k {
+            if is_rest(parts[i]) || parts[i].job != parts[k].job || parts[i].name != parts[k].name { continue }
+            let place = places[parts[k].job]
+            let one = Place { host: place.host.clone(), port: place.port.clone(), what: .Container { name: parts[k].name.clone() } }
+            try {
+                if join(parts[i].path, parts[k].path, stamp_of(parts[k].last[1..]), window)? is .Some(g) { c.faults.push(gap(one, g)) }
+            } catch { std.sys.IoError { kind, .. } => c.faults.push(fault(one, hound.logs.why_failed(kind))) }
+        }
+        drop(parts[k].path)
+    }
     let named: Vec<hound.remote.Place> = []
     for p in parts {
-        if p.job >= places.len() { continue }
+        if p.job >= places.len() || is_rest(p) { continue }
         let place = places[p.job]
         if !(place.what is .Path { .. }) {
             let one = Place { host: place.host.clone(), port: place.port.clone(), what: .Container { name: p.name.clone() } }
@@ -355,6 +515,9 @@ priv fn from_afar(jobs: [Job], at: str, window: hound.stamp.Window, now: i64, ha
     }
     c
 }
+
+/// More of a container that the stream already had a part of, from after a damaged record.
+priv fn is_rest(p: Part) -> bool { p.last.starts_with("+") }
 
 /// Early, to make room: `discard` takes what is left.
 priv fn drop(path: str) needs { std.sys.Fs } {
@@ -423,6 +586,22 @@ pub fn size(path: str) -> u64 needs { std.sys.Fs } {
     try { std.sys.Fs.stat(path)?.len } catch { std.sys.IoError { .. } => 0 }
 }
 
+/// As Docker writes a time.
+priv fn zulu(ns: i64) -> str {
+    let rest = "${ns % 1_000_000_000}"
+    let zeros: str = "000000000"
+    "${moment(ns)}.${zeros[0..9 - rest.len()]}${rest}Z"
+}
+
+/// To the second, in UTC.
+priv fn moment(ns: i64) -> str {
+    let utc = hound.stamp.Zone.utc()
+    let s = hound.stamp.Stamp { ns, zoned: true }
+    let clock = std.bytes.Bytes.new()
+    hound.stamp.push_clock(mut clock, s, utc)
+    "${hound.stamp.day(s, utc)}T${std.text.from_utf8_lossy(clock.view_of()[0..8])}"
+}
+
 /// Whole seconds, outwards.
 priv fn docker_range(w: hound.stamp.Window) -> Vec<str> {
     let out: Vec<str> = []
@@ -450,7 +629,13 @@ priv fn script(places: [hound.remote.Place], mark: str, window: hound.stamp.Wind
         }
         jobs.push("echo '$mark $i' >&2; $work; ")
     }
-    "export LC_ALL=C; part() { printf '\\n%s %s\\n' '$mark' \"$$1\"; }; logs() { if last=$$(docker logs --timestamps --tail 1 \"$$2\" 2>&1); then part \"$$1 $$2 $${last%% *}\"; docker logs --timestamps $range \"$$2\" 2>&1 || echo \"hound: the log of $$2 broke off\" >&2; else echo \"$$last\" >&2; fi; }; { $jobs} | gzip -1"
+    let from = if window.from > 0 { zulu(window.from) } else { "" }
+    let to = if window.to < std.i64.MAX { zulu(window.to) } else { "x" }
+    let start = if window.from > 0 { zulu(window.from - 1) } else { "" }
+    let old = if from.is_empty() { "0" } else { from.clone() }
+    // The same as `recover`. A time is written with all its digits, so that times compare as text.
+    let rest = "older() { expr \"x$$1\" '<' \"x$$2\" >/dev/null; }; more() { part \"$$1 $$2 +$$f\"; docker logs --timestamps --tail $$n $range \"$$2\" 2>&1; }; rest() { if older '$to' \"$$last\" && [ -n \"$$(docker logs --timestamps --since \"$${got:-$old}\" \"$$2\" 2>&1 | awk -v g=\"$$got\" '$$1 > g { print 1; exit }')\" ]; then return; fi; start=$$got; older \"$$start\" '$start' && start='$start'; n=$FEW; low=1; high=0; most=; empty=0; prev=x; try=0; while [ $$try -lt $TRIES ]; do try=$$((try+1)); m=$$(docker logs --timestamps --tail $$n \"$$2\" 2>&1 | awk '/^[0-9]+-/ { if (!m) f = $$1; m++; l = $$1 } END { print m+0, f, l }'); l=$${m##* }; f=$${m#* }; f=$${f%% *}; m=$${m%% *}; same=; [ \"$$f\" = \"$$prev\" ] && same=1; prev=$$f; if [ $$m -gt 0 ] && older \"$$start\" \"$$l\"; then if older \"$$start\" \"$$f\" && [ -z \"$$most\" ] && [ $$((n+1)) != $$high ] && { [ $$high != 0 ] || [ -z \"$$same\" ]; }; then low=$$n; if [ $$high = 0 ]; then n=$$((n*$GROW)); else n=$$(((low+high)/2)); fi; continue; fi; more \"$$1\" \"$$2\"; if ! older \"$$l\" \"$$last\" || older '$to' \"$$l\"; then return; fi; start=$$l; low=1; high=$$n; n=$$((n-m)); most=1; empty=0; elif [ $$high = 0 ] && [ $$m = 0 ] && [ -z \"$$same\" ]; then n=$$((n*$GROW)); else high=$$n; most=1; if [ $$m -gt 0 ] && [ -z \"$$same\" ]; then n=$$((n-m)); empty=0; elif [ $$m = 0 ] && [ $$empty -lt $NEXT ]; then n=$$((n-1)); empty=$$((empty+1)); else n=$$(((low+high)/2)); most=; fi; fi; [ $$n -ge $$low ] || n=$$low; done; if older '$to' \"$$last\"; then echo \"hound: the log of $$2 is incomplete: a record is damaged, and what follows it was not found\" >&2; fi; }; "
+    "export LC_ALL=C; ${rest}part() { printf '\\n%s %s\\n' '$mark' \"$$1\"; }; logs() { if last=$$(docker logs --timestamps --tail 1 \"$$2\" 2>&1); then part \"$$1 $$2 $${last%% *}\"; last=$${last%% *}; { got=$$({ docker logs --timestamps $range \"$$2\" 2>&1 || echo \"hound: the log of $$2 broke off\" >&2; } | tee /dev/fd/3 | tail -n 1); } 3>&1; got=$${got%% *}; if older \"$$got\" \"$$last\" && ! older \"$$last\" '$from'; then rest \"$$1\" \"$$2\"; fi; else echo \"$$last\" >&2; fi; }; { $jobs} | gzip -1"
 }
 
 /// Journals and login records are binary, and may be large. `-exec` and not a pipe, because the `tar` of

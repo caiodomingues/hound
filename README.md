@@ -117,8 +117,8 @@ logs copied in seconds; a whole `/var/log` of 324 MB took 12.
   `docker` command itself talks to a machine over SSH, `docker:api` goes over that same connection.
 - **Left out of directories:** systemd journals (`*.journal`) and login records (`wtmp`, `btmp`, `lastlog`).
 - **What fails is said**, such as a file you may not read. The rest is still searched, and the exit status is 2.
-- **Docker may stop early:** it reads its file up to the first damaged record, such as a crash leaves behind, and reports
-  no error. hound compares the end with the last line the container wrote and says when the log is incomplete.
+- **Docker may stop early:** `docker logs` ends at the first damaged record, such as a crash leaves behind, and reports
+  no error. hound also reads what comes after it, and says between which times lines may be missing.
 - **`--follow` works here too**, in one timeline with local files. hound asks each machine again every 2 seconds,
   or less often where answering takes longer, so that it costs a server at most about 5% of one processor. New
   files, rotation and containers that start later are picked up. A lost connection is tried again every 30
