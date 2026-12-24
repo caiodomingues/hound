@@ -109,7 +109,7 @@ It does not go with `--until`, and `.gz` files are only part of the first report
 hound copies the logs into a private temporary folder, searches them like any other file and deletes the copy.
 On the other machine it only runs commands that read, and nothing has to be installed there. Use `--since`
 when the logs are large: older files are not copied, and Docker sends only the lines from then on. Two days of
-logs copied in seconds; a whole `/var/log` of 324 MB took 10.
+logs copied in seconds; a whole `/var/log` of 324 MB took 12.
 
 - **Login:** hound uses your `ssh` and its configuration, and never asks for a password, so the host needs a key.
 - **One connection per machine:** firewalls such as `ufw limit` block an address after a few in a row. When your
