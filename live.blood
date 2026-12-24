@@ -162,8 +162,10 @@ pub fn Live.turn(mut l: hound.live.Live, walk: bool, now: i64) -> hound.live.Bat
     let ignored = l.state.ignored.len()
     let sights = l.search_new(ends)
     l.judge_watched(mut b)
+    // Asked first: an event that is shown now is shown with all its lines.
+    let begun: Vec<Option<u64>> = [if t.head is .Some(h) { t.shown.lookup(h) } else { .None } for t in l.tails]
     let next = l.show(sights, mut b)
-    l.show_rest(ends, mut b, mut next)
+    l.show_rest(begun, ends, mut b, mut next)
     while !next.is_empty() { next = l.follow(next, ends, mut b) }
     for i in 0..l.tails.len() {
         if ends[i] == l.tails[i].given { continue }
@@ -233,8 +235,15 @@ priv fn Live.look_around(mut l: Live, mut b: Batch) needs { std.sys.Fs } {
             l.files[l.tails[i].file].path = f.path.clone()
             l.files[l.tails[i].file].name = f.name.clone()
             if l.tails[i].state is .Gone { l.tails[i].state = .Awake }
-        } else if !(l.tails[i].state is .Closed) {
-            l.tails[i].state = .Gone
+        } else if !(l.tails[i].state is .Closed) && !(l.tails[i].state is .Gone) {
+            // Rotation may take it out of the paths, but its last lines may still be unread.
+            if beside(l.tails[i].path, l.tails[i].id) is .Some(f) {
+                l.files[l.tails[i].file].name = f.1.clone()
+                l.files[l.tails[i].file].path = f.0.clone()
+                l.tails[i].path = f.0.clone()
+            } else {
+                l.tails[i].state = .Gone
+            }
         }
     }
     for j in 0..logs.files.len() {
@@ -252,6 +261,22 @@ priv fn Live.look_around(mut l: Live, mut b: Batch) needs { std.sys.Fs } {
     }
 }
 
+/// Path and name of the file `id` now, if it is still in the directory of `path`.
+priv fn beside(path: str, id: Option<std.sys.FileId>) -> Option<(str, str)> needs { std.sys.Fs } {
+    if id.is_none() { return .None }
+    let cut = path.len()
+    while cut > 0 && path.byte(cut - 1) != '/' && !(std.os.target() is .Windows && path.byte(cut - 1) == '\\') { cut -= 1 }
+    // With its separator, or empty.
+    let dir = std.text.from_utf8_lossy(std.bytes.of_str(path)[0..cut])
+    let names = try { std.sys.Fs.list(if cut == 0 { "." } else { dir.clone() })? } catch { std.sys.IoError { .. } => { return .None } }
+    for e in names {
+        let other = "$dir${e.name}"
+        let found = try { std.sys.Fs.stat(other)?.file_id() } catch { std.sys.IoError { .. } => .None }
+        if found == id { return .Some((other, e.name.clone())) }
+    }
+    .None
+}
+
 /// Whether `path` is what rotation calls a copy of `of`, such as `app.log.1`. Its lines were shown before.
 priv fn is_copy(path: str, of: str) -> bool {
     path.len() > of.len() && path.starts_with(of) && (path.byte(of.len()) == '.' || path.byte(of.len()) == '-')
@@ -267,7 +292,8 @@ priv fn Live.search_new(mut l: Live, ends: [u64]) -> Vec<Sight> {
         if ends[i] == t.given { continue }
         let events: Vec<hound.logs.Caught> = []
         let d: [u8] = t.text
-        hound.logs.collect(d[t.given..ends[i]], t.file, t.lines + 1, t.last, l.hunt, wanted, t.context(l.query.zone), l.query.window, mut lines, mut events)
+        let from = t.search_from(ends[i], t.context(l.query.zone))
+        hound.logs.collect(d[from.0..ends[i]], t.file, from.1, t.last, l.hunt, wanted, t.context(l.query.zone), l.query.window, mut lines, mut events)
         for c in move events { out.push(Sight { tail: i, caught: c }) }
     }
     for s in mut out {
@@ -380,12 +406,12 @@ priv fn Live.put(mut l: Live, lead: hound.trail.Lead, move fate: hound.trail.Fat
     step
 }
 
-/// Lines that belong to an event shown earlier, written after it was.
-priv fn Live.show_rest(mut l: Live, ends: [u64], mut b: Batch, mut next: Vec<hound.trail.Lead>) {
+/// Lines that belong to an event shown earlier, written after it was. `begun` is, per tail, the step that led
+/// to that event.
+priv fn Live.show_rest(mut l: Live, begun: [Option<u64>], ends: [u64], mut b: Batch, mut next: Vec<hound.trail.Lead>) {
     for i in 0..ends.len() {
         let t = l.tails[i]
-        let .Some(head) = t.head else { continue }
-        let .Some(via) = t.shown.lookup(head) else { continue }
+        let .Some(via) = begun[i] else { continue }
         let c = t.context(l.query.zone)
         let all: [u8] = t.text
         let d = all[t.given..ends[i]]

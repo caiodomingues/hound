@@ -86,7 +86,8 @@ trail:         req_7f3a9c21 -> ord_58213377 -> pay_4c1e77ab02
   `user=42` has been seen with 4 requests it is followed; then hound says that it gave up on it, and on what
   only it had led to.
 - **Rotation:** renamed files are read to their end, emptied ones from the start, and new files in a directory
-  are picked up. Files are not kept open, so rotation is never blocked. `app.log.1` turning up beside
+  are picked up. Files are only open while they are read, and
+  on Windows even an open one can be renamed. `app.log.1` turning up beside
   `app.log` as a new file counts as a copy and is not read, which is said once.
 
 It does not go with `--until`, and `.gz` files are only part of the first report.
@@ -151,7 +152,8 @@ stops at the job and names what is `past --hops`. Add `--hops 7` to follow the p
 - An id found only in `.gz` files makes hound go over them more than once. It then keeps up to 256 MB of
   unpacked text in memory, and unpacks again what does not fit.
 - With `--follow`, lines written and removed between two turns are lost, as rotation by copying can do to any
-  reader. An identifier on more than 200 lines may give a slightly different trail than a run afterwards.
+  reader. The trail may differ a little from that of a run afterwards, because the limits are applied to what
+  was seen until then.
 - `BLOOD_THREADS` caps the workers.
 - A copy that lost its modification date can give syslog lines the wrong year, or hide a file from `--since`.
 - A scent that is itself a hub keeps all its lines in memory to sort them: 3.2 million matching lines

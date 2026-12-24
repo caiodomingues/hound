@@ -22,6 +22,8 @@ pub struct Tail {
     pub last: Option<hound.stamp.Stamp>
     /// Line of the event begun before `given`, which later lines may belong to.
     pub head: Option<u64>
+    /// Where in `text` that event starts, while it is there.
+    priv head_at: Option<u64>
     /// Length of a last line without a line break that the first report has shown as it was.
     priv stub: u64
     /// Lines on which an event already shown starts, and the step that led to it.
@@ -61,7 +63,7 @@ priv const STEP: u64 = 4_194_304
 pub fn Tail.fresh(f: hound.logs.LogFile, file: u64) -> hound.tail.Tail {
     Tail {
         path: f.path.clone(), file, id: f.id, state: .Awake, at: 0, text: std.bytes.Bytes.new(), above: 0, open: .None,
-        given: 0, lines: 0, last: .None, head: .None, stub: 0, shown: Map.new(), written: f.written,
+        given: 0, lines: 0, last: .None, head: .None, head_at: .None, stub: 0, shown: Map.new(), written: f.written,
     }
 }
 
@@ -130,7 +132,10 @@ priv fn wake(mut t: Tail, lines: u64, keep: u64, assumed: hound.stamp.Context) n
         at = hound.logs.line_start(whole, at - 1)
         t.last = hound.stamp.read(whole[at..hound.logs.line_end(whole, at)], assumed)
     }
-    if t.last.is_some() { t.head = .Some(t.above + std.bytes.count_byte(whole[0..at], '\n') + 1) }
+    if t.last.is_some() {
+        t.head = .Some(t.above + std.bytes.count_byte(whole[0..at], '\n') + 1)
+        t.head_at = .Some(at)
+    }
 }
 
 /// Reads what was added since the last time. `now` is the time of day.
@@ -186,6 +191,7 @@ priv fn restart(mut t: Tail) {
     t.lines = 0
     t.last = .None
     t.head = .None
+    t.head_at = .None
     t.stub = 0
     t.shown = Map.new()
 }
@@ -244,6 +250,16 @@ pub fn Tail.ready(mut t: hound.tail.Tail, quiet: bool, assumed: hound.stamp.Cont
     t.given + done
 }
 
+/// Where to search for what is new in the text up to `to`, and the line there. That is `given`, unless the
+/// lines from there on belong to an event that was passed over: one of them may be what puts it on the trail.
+pub fn Tail.search_from(t: hound.tail.Tail, to: u64, assumed: hound.stamp.Context) -> (u64, u64) {
+    let all: [u8] = t.text
+    if t.head is .Some(line) && t.head_at is .Some(at) && at < t.given && t.given < to && !t.shown.contains(line) {
+        if hound.stamp.read(all[t.given..hound.logs.line_end(all, t.given)], assumed).is_none() { return (at, line) }
+    }
+    (t.given, t.lines + 1)
+}
+
 /// The text up to `to` has been dealt with. Keeps about the last `keep` bytes of it.
 pub fn Tail.give(mut t: hound.tail.Tail, to: u64, keep: u64, assumed: hound.stamp.Context) {
     let all: [u8] = t.text
@@ -253,6 +269,7 @@ pub fn Tail.give(mut t: hound.tail.Tail, to: u64, keep: u64, assumed: hound.stam
         if hound.stamp.read(all[at..hound.logs.line_end(all, at)], assumed) is .Some(s) {
             t.last = .Some(s)
             t.head = .Some(t.lines + std.bytes.count_byte(all[t.given..at], '\n') + 1)
+            t.head_at = .Some(at)
             break
         }
     }
@@ -262,7 +279,13 @@ pub fn Tail.give(mut t: hound.tail.Tail, to: u64, keep: u64, assumed: hound.stam
     // Forget up to an event, so that none is kept without its first line.
     let start = next_event(all[0..to], to - keep, assumed)
     t.above += std.bytes.count_byte(all[0..start], '\n')
+    // Only events in the text can be met again.
+    let head = if t.head is .Some(h) { h } else { 0 }
+    let shown: Map<u64, u64> = Map.new()
+    t.shown.for_each { line, via => if line > t.above || line == head { shown.insert(line, via) } }
+    t.shown = shown
     t.open = .None
+    t.head_at = if t.head_at is .Some(h) && h >= start { .Some(h - start) } else { .None }
     t.given -= start
     t.text.consume(start)
 }

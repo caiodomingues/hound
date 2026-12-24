@@ -80,6 +80,22 @@ test "an event written in pieces is shown whole, and what comes late is shown as
     }
 }
 
+test "an event is shown from its start even if only a late line puts it on the trail" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.MemFs } {
+        add("/logs/a.log", "2026-12-23 12:00:00 start\n")?
+        let l = start("req_8f2a")?
+        add("/logs/a.log", "2026-12-23 12:00:01 dump\n    first\n")?
+        assert turns(mut l) == ""
+        add("/logs/a.log", "    second req_8f2a\n    third\n")?
+        let b = l.turn(false, NOW)
+        assert at(l, b) == "a.log:2"
+        assert b.found[0].event.text.to_str()? == "2026-12-23 12:00:01 dump\n    first\n    second req_8f2a\n    third"
+        add("/logs/a.log", "    fourth\n")?
+        assert turns(mut l) == "a.log:6"
+        assert fate(l, "req_8f2a") == .Some(.Followed { lines: 1 })
+    }
+}
+
 test "a line cut short in the first report is shown again when it is whole, and only then" {
     provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.MemFs } {
         add("/logs/a.log", "2026-12-23 12:00:00 req_8f2a job")?
@@ -159,6 +175,21 @@ test "a rotated log is read to its end, and then the new one" {
         assert turns(mut l, true) == ""
         add("/logs/a.log", "2026-12-23 12:00:04 req_8f2a five\n")?
         assert turns(mut l, true) == "a.log:1"
+    }
+}
+
+test "a rotated log that was named by itself is read to its end too" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Clock.Fixed, std.sys.MemFs } {
+        add("/logs/a.log", "2026-12-23 12:00:00 req_8f2a one\n")?
+        let q = hound.trail.Query { scent: hound.pivot.of_scent("req_8f2a")?, paths: ["/logs/a.log"], hops: 2, through: [], zone: hound.stamp.Zone.parse("Z")?, window: hound.stamp.Window.all() }
+        let t = hound.trail.track(q)
+        let l = hound.live.Live.new(move q, move t)
+        add("/logs/a.log", "2026-12-23 12:00:01 req_8f2a two\n")?
+        std.sys.Fs.rename("/logs/a.log", "/logs/a.log.1")?
+        assert turns(mut l) == "a.log.1:2"
+        add("/logs/a.log", "2026-12-23 12:00:02 req_8f2a three\n")?
+        assert turns(mut l, true) == "a.log:1"
+        assert turns(mut l, true) == ""
     }
 }
 

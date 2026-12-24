@@ -87,8 +87,8 @@ recent text, because a pass over the whole logs for each new id would never catc
 - **A shorter way counts.** Breadth first finds the shortest way to each pivot. Live, the longer one may come
   first and end at the hop limit, so a pivot met nearer to the scent is judged again. Without that, one trail
   on real logs lost 93 of its 465 lines.
-- **Files are known by their number, not their name.** That tells a renamed log from a new one. They are opened
-  only to read, because an open file can keep its owner from renaming it on Windows.
+- **Files are known by their number, not their name.** That tells a renamed log from a new one. One
+  that rotation moved out of the given paths is looked for in the same directory, for its last lines.
 
 It was checked by feeding logs in random pieces to a followed directory and comparing with a plain run on the
 result.
